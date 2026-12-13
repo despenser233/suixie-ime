@@ -1,0 +1,42 @@
+# Sub-repository (tracked separately on suixie-local branch)
+/suixie-ime/
+
+# Local models, adapters, and weights
+*.gguf
+Qwen3.5-*/
+
+# Python environments, runtimes, and native binaries
+.venv/
+qwen35-env/
+convert-deps/
+desktop-deps/
+ui-runtime/
+vulkan/
+llama.cpp-b13171/
+__pycache__/
+*.pyc
+*.pyo
+*.exe
+*.dll
+*.bin
+
+# User private learning data, local state, and shortcuts
+*.dpapi
+已提交正文/
+my_phrases.json
+phrase_candidates.json
+settings.json
+suixie.lock
+*.lnk
+_archive/
+
+# Large dictionary dumps, installers, and backups
+ime-setup/rime-ice/
+ime-setup/extractor/
+ime-setup/dict-compare/*.yaml
+*.dict.yaml
+*.bak
+*.orig
+*.partial
+*.staged
+*.tmp

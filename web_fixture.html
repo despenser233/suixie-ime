@@ -1,0 +1,22 @@
+<!doctype html><meta charset=utf-8><title>Suixie web fixture</title>
+<style>body{font:18px system-ui;margin:5%}input,textarea,div{display:block;border:1px solid #aaa;padding:10px;margin:14px;width:70%;font:inherit}</style>
+<h3>随写 · 网页输入测试</h3>
+<input aria-label="SX1" value="我最近发现这个问题">
+<textarea aria-label="SX2">我最近发现这个问题</textarea>
+<div aria-label="SX3" contenteditable>我最近发现这个问题</div>
+<input aria-label="SX4" type=search value="我最近发现这个问题">
+<input aria-label="SX5" role=combobox value="我最近发现这个问题">
+<input aria-label="SX6" readonly value="只读">
+<input aria-label="SX7" type=password>
+<script>
+const fields=[...document.querySelectorAll('[aria-label]')];
+function run(i=0){
+ if(!fields[i]){document.querySelector('h3').textContent='测试结束';return}
+ const el=fields[i];el.focus();
+ if(el.isContentEditable)getSelection().collapse(el.firstChild,5);
+ else if(!el.readOnly)el.setSelectionRange(5,5);
+ setTimeout(()=>run(i+1),1050)
+}
+setTimeout(()=>run(),850)
+</script>
+

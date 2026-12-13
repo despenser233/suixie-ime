@@ -1,0 +1,398 @@
+[
+  {
+    "file": "backends.json",
+    "sha": "7C4B1AF67B1B7256C9BC53888D7665B85CC8D37E33908809FDCBF67E62219D2C"
+  },
+  {
+    "file": "LGPL-2.0.txt",
+    "sha": "510CCB0BA9B0A9BF99343901040A8EC42F92310704203D2068CEA815CBBABB8F"
+  },
+  {
+    "file": "LICENSE.txt",
+    "sha": "8383DBC7C8938F879BDBFBB6366DF57B3E2B9612B631714D14F0D5FA7F158A8F"
+  },
+  {
+    "file": "PIMELauncher.exe",
+    "sha": "0D8379284E1AE143070A513BEE1949B912F0D24F5A909311A6CFA42EF70904BC"
+  },
+  {
+    "file": "PSF.txt",
+    "sha": "D9D514705A95E098A08C52D61B3C36802CD7A6C6E2175C5DA647AD3E75C127B1"
+  },
+  {
+    "file": "python\\keycodes.py",
+    "sha": "C9C0CE036B5E980FCFF1FED7D9B49E0BBBA4079F6105A144B8646F9BDB42D335"
+  },
+  {
+    "file": "python\\server.py",
+    "sha": "6187120119DBB9085D0452FF46367C548735B926EAE1C192DF7A570DE929E256"
+  },
+  {
+    "file": "python\\serviceManager.py",
+    "sha": "619F08F749AFCF174B34D2A14000B1FD8A15D901AEC383CEF157E8C816E888C7"
+  },
+  {
+    "file": "python\\textService.py",
+    "sha": "34BFFBD32D33A5E75AA87D15EBAEA8548703C06FD15A83F9DB0434A2C3EEF99D"
+  },
+  {
+    "file": "python\\input_methods\\__init__.py",
+    "sha": "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
+  },
+  {
+    "file": "python\\input_methods\\suixie\\__init__.py",
+    "sha": "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
+  },
+  {
+    "file": "python\\input_methods\\suixie\\bridge.py",
+    "sha": "F0387D44BE923807BBF24AFD9E2992421C5D7DAFC74E5CBF6B53AB6E74D73F15"
+  },
+  {
+    "file": "python\\input_methods\\suixie\\icon.ico",
+    "sha": "83A2F8A3132BE85A4BCDD60BAA4D8AE6F780975539BE1D0DB1EE422F2656379C"
+  },
+  {
+    "file": "python\\input_methods\\suixie\\ime.json",
+    "sha": "8B494198D24DEFE3C8589EE6038BE611B31970801AA110B8029E353D94642676"
+  },
+  {
+    "file": "python\\input_methods\\suixie\\ime.py",
+    "sha": "91FA8491538E4BAAB640F9E2A5CFF47B30DBBB8988D574E93B874674B4062AE0"
+  },
+  {
+    "file": "python\\input_methods\\suixie\\pinyin.py",
+    "sha": "8A3FE22FB13944701EB19FC9121E23289FF8801A5CA18016B0342C2D9540E1A7"
+  },
+  {
+    "file": "python\\input_methods\\suixie\\vendor\\Pinyin2Hanzi\\data\\dag_char.json",
+    "sha": "F936225FB53DC56BBB2E55E581D18B4CAD159FDD70FDB8A912249977200B4978"
+  },
+  {
+    "file": "python\\input_methods\\suixie\\vendor\\Pinyin2Hanzi\\data\\dag_phrase.json",
+    "sha": "CCBAAE04E6E9F21C732ED33426671EDFFC6A3B8DB27E9B65973362F76415C7E3"
+  },
+  {
+    "file": "python\\python3\\_asyncio.pyd",
+    "sha": "1C12AF205C862D7C2CB631BDD7280DDB0BE28F83343B110C73EFD1483463C952"
+  },
+  {
+    "file": "python\\python3\\_bz2.pyd",
+    "sha": "9C85ED9D3DF4DE3D65666A333C91980F01BABBADBDFDE5B86082233E81CA1125"
+  },
+  {
+    "file": "python\\python3\\_ctypes.pyd",
+    "sha": "2C5E17ED6DE178D7769A19C89E7DDBFB06541E20B481CED8CD11A1C09075DF59"
+  },
+  {
+    "file": "python\\python3\\_decimal.pyd",
+    "sha": "048415F6F1BD4A912C8D9BC7C0690F56295C1FE6A6AF3EC1892699ED48B9B9C3"
+  },
+  {
+    "file": "python\\python3\\_elementtree.pyd",
+    "sha": "64CBA3A0F7E30CBB1B8CC4F40AE5BB89B1F12E278976ED047E39F43F55BB2D77"
+  },
+  {
+    "file": "python\\python3\\_hashlib.pyd",
+    "sha": "ADFDBEC89BC190CCC47020B2D178565F8AFBF28480F2B0AAA8EDE2257B7EF45E"
+  },
+  {
+    "file": "python\\python3\\_lzma.pyd",
+    "sha": "8295D087EFCBC0CE0E053CF27D6D9A875F4454073658119DB310D27B9C14A357"
+  },
+  {
+    "file": "python\\python3\\_multiprocessing.pyd",
+    "sha": "ECBE6C0212C6F5CFD12DFC5F93668DBEB1B6CD37809B3A79133DF2760E308915"
+  },
+  {
+    "file": "python\\python3\\_overlapped.pyd",
+    "sha": "EBA3A894E620F18810C6B4579CFDCBFFEFE373CB5E0A09201C3286B36545F8D4"
+  },
+  {
+    "file": "python\\python3\\_queue.pyd",
+    "sha": "43BE57CAFDC56B17A022B52AA929F07C990B7239A1D69BA4ABB8A10686B3C850"
+  },
+  {
+    "file": "python\\python3\\_remote_debugging.pyd",
+    "sha": "707E4C87B8787F175399CF74E8C5B95D9FA1CBDB3E04F89FA9FDBA36F9F09BE7"
+  },
+  {
+    "file": "python\\python3\\_socket.pyd",
+    "sha": "61C0D47B6A58B0F0538F63684C6E440D1C149F3FAEBA0175AA633A86B4DCA091"
+  },
+  {
+    "file": "python\\python3\\_sqlite3.pyd",
+    "sha": "7B8B761533A32F7B537C1BDB5E98334CDE40C13889B44DBA8E654AD1B99F9875"
+  },
+  {
+    "file": "python\\python3\\_ssl.pyd",
+    "sha": "077FC2A6C954E251324709C50FDC6006BB8E93D321BA6635F8AEFFAC2D45C0C2"
+  },
+  {
+    "file": "python\\python3\\_uuid.pyd",
+    "sha": "49ED57D73ADB72AF53AA86616D57DFA695902B20405CD076D6D5CBE6DA1057E1"
+  },
+  {
+    "file": "python\\python3\\_wmi.pyd",
+    "sha": "1F9090C3E4A5F5FCB30ADA1ED154EEE851C2DB3C67C37575C86633D9A4CCF33C"
+  },
+  {
+    "file": "python\\python3\\_zoneinfo.pyd",
+    "sha": "2680E9FB4A2EE0095C3928B6AF2059D6AF51A9B8120F8A4B0ECF7EB52FF4FABA"
+  },
+  {
+    "file": "python\\python3\\_zstd.pyd",
+    "sha": "468C9F843336575C08B46CE206E9AF18ED478B3D73BEAE63F962A4D246BDE58F"
+  },
+  {
+    "file": "python\\python3\\build-details.json",
+    "sha": "53932448420C6886A539CB16D45E74D964A7346B55B6EBC642862E49B78FF691"
+  },
+  {
+    "file": "python\\python3\\libcrypto-3.dll",
+    "sha": "63E23326BDA83EC9FFB380191A77C0F3288EAE70B97371AE319170001BCE88B9"
+  },
+  {
+    "file": "python\\python3\\libffi-8.dll",
+    "sha": "B982741576A050860C3F3608C7B269DBD35AB296429192B8AFA53F1F190069C0"
+  },
+  {
+    "file": "python\\python3\\libssl-3.dll",
+    "sha": "EE5B87A0B164556D77917DF69EC2092D02DA6F1A471B232545B666A0600D8089"
+  },
+  {
+    "file": "python\\python3\\libtommath.dll",
+    "sha": "4EB6C6E87FEFE02C0515D48BD4E658A2A1454C6DD5CAE2FC7C7972943F50B3D4"
+  },
+  {
+    "file": "python\\python3\\LICENSE.txt",
+    "sha": "8B118FF55FECFB456A77061E8B0546CFA105EC9530ED7E52821DB5EA5B531B5F"
+  },
+  {
+    "file": "python\\python3\\pyexpat.pyd",
+    "sha": "6A2EB7CF24961262DE36C45CC5324B925BC13189BE71E5BF1F1BFA8547BBF4F1"
+  },
+  {
+    "file": "python\\python3\\python.cat",
+    "sha": "BDDF39020A4D1F556B6134563E0AAE269B12C0750C63FAC2F0EC1B94A3C6D2D0"
+  },
+  {
+    "file": "python\\python3\\python.exe",
+    "sha": "BF2AA38DC68C87900ED935125B68C944C9613B3F0F08512BF493C895086596A4"
+  },
+  {
+    "file": "python\\python3\\python3.dll",
+    "sha": "B04073AA365FC4100A2683E785418FBE1D3410D7079DBE09C4A922DE5AA8086F"
+  },
+  {
+    "file": "python\\python3\\python315._pth",
+    "sha": "2F44B1E921F0C2B878D1D3226B731B186B87543AADB0656BF0ADAB237AEAB887"
+  },
+  {
+    "file": "python\\python3\\python315.dll",
+    "sha": "8DB13DCEC6FD6DADA29EBF481C662332278C240EFC4103E7C1114265C68CFED2"
+  },
+  {
+    "file": "python\\python3\\python315.zip",
+    "sha": "66568B7F3A7DBD23B9BB679EE47E46A9D3A5A75A5E7D78557318732BE9D80330"
+  },
+  {
+    "file": "python\\python3\\python3t.dll",
+    "sha": "E95732B8522450900E20F9A70F45EC490B8BE217907A1FA510E3E372D7B82786"
+  },
+  {
+    "file": "python\\python3\\pythonw.exe",
+    "sha": "68267D8050C58B5A56135194B446A80584723A531946B7D9837F1599DA639155"
+  },
+  {
+    "file": "python\\python3\\requirements.txt",
+    "sha": "3EB14D4CA8C63E29138D620FD6A2E76B839ADD5C631E3DB69F8123104F3C15D5"
+  },
+  {
+    "file": "python\\python3\\select.pyd",
+    "sha": "88F2E8EFE711509E54F6D8952E352AF768C693102FE732D747DFB5820298CFA3"
+  },
+  {
+    "file": "python\\python3\\sqlite3.dll",
+    "sha": "6E97D648BE273559127EB193EAD6D3CE2A3A203CE02B14086869CCC1EDFD7BAA"
+  },
+  {
+    "file": "python\\python3\\unicodedata.pyd",
+    "sha": "A4F827B4FEC5F62C2947383414A439FBB67B6E39FAF33F70BE4D712F2C25120E"
+  },
+  {
+    "file": "python\\python3\\vcruntime140.dll",
+    "sha": "2FA6EFC053203460A23D3A25158F227D895D2DADC63ACC1A372DA97C3A4281C3"
+  },
+  {
+    "file": "python\\python3\\winsound.pyd",
+    "sha": "5F6C467EC8B9B29D49703297E6E4722BC6F505AEB372BFD2DA2E4A45270E8167"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\PIME.pth",
+    "sha": "28D086CA74D5976982EB3084C4E39FB48A740D665B4748B841BD6D8A1FD07EEA"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\__init__.py",
+    "sha": "92E420E98C747A942CD91787C71D98D85B6F5B807D00F7F5BEE6E8138C568CE5"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\__init__.pyi",
+    "sha": "47BC19D0A46CEDD295EE7BD765389D88ED7FB44D2C487E3B442E7C1693D22099"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\_locale_data.py",
+    "sha": "977B24373603E4975A237C263F586320A194D4A1F9E964585D2DF511A2FE3C33"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\auth.py",
+    "sha": "49666CE4EDFD1B097A215E304D4AE9B528F15277E278FB429330182684586052"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\autoreload.py",
+    "sha": "3F4496CFF58C21B06447D0C4223068BDFAD0378BD22D59005B303F3A6F5E566E"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\concurrent.py",
+    "sha": "85920B9E02BFF7C5BE4A99B2B2452DD788D632E5893053C937EF5BDC073DF634"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\curl_httpclient.py",
+    "sha": "A58CA21FA07F54DD4B8AB9A305A08824E0DB081E45F76A41936397D0CEE5C575"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\escape.py",
+    "sha": "96121234BC925DC170E1C7695A2EF97557415186CEB115C12DD281C995E8C582"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\gen.py",
+    "sha": "F4488E42498FA42420541BAEA90A9CCD8DEAF817D5B4414D6D6755C9B64880CB"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\http1connection.py",
+    "sha": "FCFAD95E449711D3B5954923C8F71F3A677998D2449D443616860484AA11C7B6"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\httpclient.py",
+    "sha": "E492EBB8F87A699606EC745F734409018F1FBDDB115891A3BE155B6BB49D6059"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\httpserver.py",
+    "sha": "26922B944AED92C5E222970D11037B4F34577134175AFDBCF18604AF7BD68B3D"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\httputil.py",
+    "sha": "D09385A21D80CFE1C26B9C6D2046E6FD97E9212E3B841C63D0760D6D04E986A9"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\ioloop.py",
+    "sha": "9094C02E5E707F33020F1F8B8795535D011C18E6F40BAE0EAD5BE51BFF27157D"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\iostream.py",
+    "sha": "1F6F3E7D83E0A1FF24EA8851DDB204779D263BC86A7000451FA6CC1577E093AA"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\locale.py",
+    "sha": "D23460F53FBE2DCA872943870BAF9194CEDACD5751DD3A9CF3120C0B2A9A4B5B"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\locks.py",
+    "sha": "C136401FE1610BBB57EC7A7FE2D18B46AF8F4965F99FA13ED6FBBF62C46271FC"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\log.py",
+    "sha": "A2498EAC25B09B7E856A0CB2427733A6BBB127A0A72006D770085CE71DABF6E1"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\netutil.py",
+    "sha": "9F157628686D79CA4C27D82F22C70C281BE98145C2E559508C64FFA20AA9E809"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\options.py",
+    "sha": "D9889FEBA68C0CFC08A33DBD9042ECA1E73004785667E6BC50D34ACC68C8BDFF"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\process.py",
+    "sha": "5CEBFBC93D7FEAD23A58ECCEDC09E9FE88B6C579CCC695EFEB1E508255F2DAE4"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\py.typed",
+    "sha": "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\queues.py",
+    "sha": "75DBA7B24B348EC1ACD3B35E3D99B39B303E31764D4EB9D8E226A392010D1B38"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\routing.py",
+    "sha": "4C270F7154C053702FFC429EA7127E89CAD22A0F49C4EE93532E07DAE85ADB7E"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\simple_httpclient.py",
+    "sha": "2914A327879B3838DDFB4EE0C07E224991D7F5E21D717AC72B711DF9BE89CF80"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\speedups.pyd",
+    "sha": "E3A0FD60C21CB3A1E369325CFCF063C0292C3D5719F20F865E2E6E8301FF1331"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\speedups.pyi",
+    "sha": "6CE7B65776E78643A79EA3DA3B60431E30C262E5ADF000D87943623FBDCA41B2"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\tcpclient.py",
+    "sha": "D903D22D8AE1DB9BBC5488BCD0840C2BA6358DE108C9EE2CCADBCCABB87F0C9E"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\tcpserver.py",
+    "sha": "0B4259B7EFF0E39D9ABD4792450F98726AE1229631B8DD2974F64F4BCD3E0F98"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\template.py",
+    "sha": "75568E5278E4BFDDEED2D4B2A8BFB758CE507DA086E1C998A0458C4BD3980FF0"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\testing.py",
+    "sha": "EE8F6E86CC9EC66372C6AF592B2DC5035DA7181B42127071ACE7B7C0714BD30F"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\util.py",
+    "sha": "30ADF87A3BBFC87C3EF7CB2C0A590B8B6A8F5C06744CBE111A887309B9465D3D"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\web.py",
+    "sha": "23443F8B5F01B2911C2FA1B2D4FDC7C939333EC20DA404E1DE3935727300D566"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\websocket.py",
+    "sha": "5A8A77D51A22C9A027C26D1A4E1C4A3D4A98006B3CD05A3063936DB35B13932E"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\wsgi.py",
+    "sha": "2075B8DD39B827C450F9C66FD7BBE8AD0945B1BBDBE133195C5389575F09F68D"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\platform\\__init__.py",
+    "sha": "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\platform\\asyncio.py",
+    "sha": "7494DD269FC61D3274EA1E49F6E5A243C4D044510D2A8F995C72C2E21209420E"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\platform\\caresresolver.py",
+    "sha": "C36793B46E4EF23A144D23F163873A881294DA08E2B7FFC9132DD1EB06A09E10"
+  },
+  {
+    "file": "python\\python3\\Lib\\site-packages\\tornado\\platform\\twisted.py",
+    "sha": "3708BB1E131A90BBA4F7892A033BC67801BD8D5420F769794592E0F58B3ADBE1"
+  },
+  {
+    "file": "x64\\PIMETextService.dll",
+    "sha": "1265B4F76268EBA82E4839FB8E9621F0F6103D9413F19E2C01E68AFB2EE394B5"
+  },
+  {
+    "file": "x86\\PIMETextService.dll",
+    "sha": "0C90EDBBE97736523A95D5BA9BA4745E487BEB9673A4ADA90AF8E0CB31A7B1AF"
+  }
+]
