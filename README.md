@@ -4,6 +4,9 @@
 
 ## 仓库结构（双仓库管理）
 
+- **远程仓库**：https://github.com/despenser233/suixie-ime.git
+  - `main` 分支：根仓库（`E:\AI\local`）
+  - `suixie-plugin` 分支：输入法插件子仓库（`E:\AI\local\suixie-ime` 的 `suixie-local` 分支）
 - **根仓库（本目录 `E:\AI\local`）**：本地 AI 推理常驻服务、可视化设置中心（PySide6）、个人整句 LoRA 微调脚本、词库构建脚本与测试套件。
   - 核心运行模块：`suixie.pyw`、`ime_worker.py`、`native_predict.py`、`initial_index.py`、`completions.py`、`candidate_filter.py`、`candidate_bar.py`、`preferences.py`、`learning.py`、`private_store.py`、`train_personal.py`、`associations.py`、`context_sample.py`、`popup_position.py`、`desktop_predict.py`、`native_edit.py`
   - 词库构建脚本：`ime-setup/build_rime_ice_dict.py`
