@@ -1,0 +1,14 @@
+{
+ "name":"随写拼音",
+ "version":"0.1",
+ "guid":"{D0591405-9035-47E7-A03A-33935185F9DE}",
+ "locale":"zh-Hans-CN",
+ "fallbackLocale":"zh-CN",
+ "icon":"icon.ico",
+ "win8_icon":"",
+ "moduleName":"ime",
+ "serviceName":"SuixieTextService",
+ "configTool":"",
+ "configToolParams":"",
+ "configToolDir":""
+}
