@@ -1,6 +1,7 @@
 import sys,tempfile,queue
 from pathlib import Path
-sys.path.insert(0,str(Path(sys.argv[1] if len(sys.argv)>1 else 'suixie-ime/python').resolve()))
+import _paths
+_paths.setup(sys.argv[1] if len(sys.argv) > 1 else None)
 from input_methods.suixie import ime
 tmp=tempfile.TemporaryDirectory()
 ime.SETTINGS=Path(tmp.name)/'cfg'

@@ -1,6 +1,8 @@
 import ctypes as c
 from unittest.mock import MagicMock,patch
 import os
+import _paths
+_paths.setup()
 import desktop_predict as d
 u=d.user
 root=u.CreateWindowExW(0,'STATIC','Suixie test',0x10cf0000,50,50,420,160,None,None,None,None)

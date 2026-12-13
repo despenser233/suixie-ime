@@ -1,4 +1,6 @@
 """Regression checks against the installed model and Rime dictionary."""
+import _paths
+_paths.setup()
 from native_predict import Predictor
 from initial_index import InitialIndex
 

@@ -1,8 +1,9 @@
 import json, queue, sys, tempfile, threading, time
 from pathlib import Path
 
-sys.path.insert(0, str(Path.cwd()))
-sys.path.insert(0, str(Path('suixie-ime/python').resolve()))
+import _paths
+
+_paths.setup()
 import learning, preferences
 from input_methods.suixie import ime, habits, rerank
 

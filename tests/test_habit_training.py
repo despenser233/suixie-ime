@@ -1,5 +1,7 @@
 import tempfile,runpy,sys
 from pathlib import Path
+import _paths
+_paths.setup()
 import learning as L
 with tempfile.TemporaryDirectory() as t:
  d=Path(t)
@@ -15,7 +17,7 @@ with tempfile.TemporaryDirectory() as t:
  assert L.pending()==sum(len(s) for s in lines) and L.variety()==10
  ids=L.fingerprints()
  sys.argv=['train_personal.py','--model','0']
- runpy.run_path('train_personal.py',run_name='__main__')
+ runpy.run_path(str(_paths.ROOT / 'train_personal.py'),run_name='__main__')
  L.remember(ids)
  assert L.pending()==0
  sample='我想再测试一下新的句子收录效果。'

@@ -10,8 +10,9 @@ import threading
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path.cwd()))
-sys.path.insert(0, str(Path('suixie-ime/python').resolve()))
+import _paths
+
+_paths.setup()
 
 import associations
 import completions

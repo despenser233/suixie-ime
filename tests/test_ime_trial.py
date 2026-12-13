@@ -1,3 +1,5 @@
+import _paths
+_paths.setup()
 from ime_trial import *
 from PySide6.QtGui import QKeyEvent
 import time

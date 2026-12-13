@@ -1,4 +1,6 @@
 import ctypes as c
+import _paths
+_paths.setup()
 import popup_position as p
 from unittest.mock import patch
 from types import SimpleNamespace

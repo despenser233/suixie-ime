@@ -1,6 +1,6 @@
 import sys,pathlib
-base=pathlib.Path(sys.argv[1] if len(sys.argv)>1 else 'suixie-ime/python').resolve()
-sys.path.insert(0,str(base))
+import _paths
+base = _paths.setup(sys.argv[1] if len(sys.argv) > 1 else None)
 from input_methods.suixie.rime_engine import session
 from input_methods.suixie import habits
 e=session()
