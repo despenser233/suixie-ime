@@ -704,7 +704,14 @@ class SuixieTextService(TextService):
                     self.context=(prefix+letter)[-self.options.get('context',128):]
                     self.last_commit=now
             elif k not in (VK_SHIFT,0xa0,0xa1,VK_CAPITAL):
-                self._evidence.mark_dirty()
+                ctrl_down=bool(e.isKeyDown(VK_CONTROL))
+                shift_down=bool(e.isKeyDown(VK_SHIFT))
+                if (ctrl_down and k==86) or (shift_down and k==0x2d):  # Ctrl+V / Shift+Insert
+                    self._evidence.mark_paste()
+                elif ctrl_down and k in (90,89,88,65):  # Ctrl+Z / Ctrl+Y / Ctrl+X / Ctrl+A
+                    self._evidence.mark_undo()
+                else:
+                    self._evidence.mark_cursor_move()
                 self.context=''
             self.after_number=False
             self.pending=self.refresh_key=None

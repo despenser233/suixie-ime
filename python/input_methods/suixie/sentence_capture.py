@@ -15,7 +15,11 @@ MAX_CHARS = 384
 IDLE_TIMEOUT = 60.0
 
 _NORM_RE = re.compile(r'[\u4e00-\u9fff]|[a-z0-9]')
-_SENTENCE_SPLIT = re.compile(r'(?<=[。！？!?])\s*')
+_ZH_SENTENCE_SPLIT = re.compile(r'(?<=[。！？!?])\s*')
+_EN_PERIOD_SPLIT = re.compile(
+    r'(?<!\d)(?<!\bMr)(?<!\bMrs)(?<!\bMs)(?<!\bDr)(?<!\bvs)(?<!\bNo)(?<!\be\.g)(?<!\bi\.e)(?<!\betc)\.\s+(?=[A-Za-z\u4e00-\u9fff])'
+)
+_URL_TOKEN = re.compile(r'https?://\S+|www\.\S+', re.IGNORECASE)
 
 
 class _GUID(c.Structure):
@@ -250,6 +254,38 @@ def _norm_counter(text):
     return Counter(_NORM_RE.findall((text or '').lower()))
 
 
+def _split_sentences(line):
+    """Split a line into sentences on CJK/ASCII enders and safe English periods (preserving decimals/versions/URLs/abbrevs)."""
+    if not line:
+        return []
+    # Temporarily mask URLs so dots inside URLs never split.
+    urls = []
+    def _mask(m):
+        urls.append(m.group(0))
+        return f'\x00URL{len(urls) - 1}\x00'
+    masked = _URL_TOKEN.sub(_mask, line)
+    chunks = []
+    for part in _ZH_SENTENCE_SPLIT.split(masked):
+        part = part.strip()
+        if not part:
+            continue
+        # Restore period at end of each split piece from _EN_PERIOD_SPLIT
+        sub = _EN_PERIOD_SPLIT.split(part)
+        for i, s in enumerate(sub):
+            s = s.strip()
+            if not s:
+                continue
+            if i < len(sub) - 1 and not s.endswith('.'):
+                s += '.'
+            chunks.append(s)
+    restored = []
+    for ch in chunks:
+        for i, u in enumerate(urls):
+            ch = ch.replace(f'\x00URL{i}\x00', u)
+        restored.append(ch)
+    return restored
+
+
 def _extract_candidates(raw_text):
     """Extract candidate final sentences (last non-empty line, plus its trailing sentence if multi-sentence)."""
     if not raw_text:
@@ -259,10 +295,30 @@ def _extract_candidates(raw_text):
         return []
     last_line = lines[-1][-MAX_CHARS:].strip()
     out = [last_line]
-    parts = [p.strip() for p in _SENTENCE_SPLIT.split(last_line) if p.strip()]
+    parts = _split_sentences(last_line)
     if len(parts) > 1 and parts[-1] != last_line:
         out.append(parts[-1])
     return out
+
+
+def _lcs_len(a, b):
+    """Length of longest common subsequence for short normalized char lists (bounded to MAX_CHARS)."""
+    if not a or not b:
+        return 0
+    if len(a) > 160:
+        a = a[-160:]
+    if len(b) > 160:
+        b = b[-160:]
+    prev = [0] * (len(b) + 1)
+    for ca in a:
+        curr = [0] * (len(b) + 1)
+        for j, cb in enumerate(b, 1):
+            if ca == cb:
+                curr[j] = prev[j - 1] + 1
+            else:
+                curr[j] = prev[j] if prev[j] >= curr[j - 1] else curr[j - 1]
+        prev = curr
+    return prev[-1]
 
 
 class SentenceEvidence:
@@ -270,51 +326,92 @@ class SentenceEvidence:
 
     def __init__(self):
         self.typed_counts = Counter()
+        self.typed_seq = []
         self.fallback_text = ''
-        self.dirty = False
+        self.cursor_moved = False
+        self.had_paste = False
+        self.had_undo = False
         self.last_time = 0.0
+
+    @property
+    def dirty(self):
+        return self.cursor_moved or self.had_paste or self.had_undo
 
     def has_evidence(self):
         return bool(self.typed_counts or self.fallback_text)
 
     def reset(self):
         self.typed_counts.clear()
+        self.typed_seq.clear()
         self.fallback_text = ''
-        self.dirty = False
+        self.cursor_moved = False
+        self.had_paste = False
+        self.had_undo = False
         self.last_time = 0.0
 
     def record_typed(self, text, now=None):
         if not text:
             return
         ts = time.monotonic() if now is None else now
-        self.typed_counts.update(_NORM_RE.findall(text.lower()))
+        norm = _NORM_RE.findall(text.lower())
+        self.typed_counts.update(norm)
+        self.typed_seq.extend(norm)
+        if len(self.typed_seq) > MAX_CHARS * 2:
+            self.typed_seq = self.typed_seq[-MAX_CHARS * 2:]
         self.fallback_text += text
         self.last_time = ts
 
     def record_backspace(self):
         if self.fallback_text:
+            removed = self.fallback_text[-1]
             self.fallback_text = self.fallback_text[:-1]
             self.last_time = time.monotonic()
+            # Revoke character evidence for confirmed trailing backspaces (no cursor jump / paste / undo).
+            if not self.dirty:
+                for nc in _NORM_RE.findall(removed.lower()):
+                    if self.typed_counts.get(nc, 0) > 1:
+                        self.typed_counts[nc] -= 1
+                    else:
+                        self.typed_counts.pop(nc, None)
+                    if self.typed_seq and self.typed_seq[-1] == nc:
+                        self.typed_seq.pop()
+
+    def mark_cursor_move(self):
+        self.cursor_moved = True
+
+    def mark_paste(self):
+        self.had_paste = True
+
+    def mark_undo(self):
+        self.had_undo = True
 
     def mark_dirty(self):
-        """Mark local fallback buffer as potentially out-of-sync (e.g. arrow keys / paste / shortcuts).
-        Does NOT clear typed_counts so UIA final-text verification still succeeds if the user edited their own sentence.
-        """
-        self.dirty = True
+        """Legacy helper: marks cursor/edit state as non-linear without clearing typed evidence."""
+        self.cursor_moved = True
 
     def verify_final_text(self, final_text, min_coverage=MIN_COVERAGE, min_chars=MIN_CHARS):
         if not final_text or not self.typed_counts:
             return None
+        # If an explicit paste occurred, require 100% character coverage so pasted fragments cannot sneak in.
+        req_cov = 1.0 if self.had_paste else min_coverage
         for cand in _extract_candidates(final_text):
             if len(cand) < min_chars:
                 continue
-            cc = _norm_counter(cand)
-            total = sum(cc.values())
+            cand_norm = _NORM_RE.findall(cand.lower())
+            total = len(cand_norm)
             if total < min_chars:
                 continue
+            cc = Counter(cand_norm)
             matched = sum((cc & self.typed_counts).values())
-            if (matched / total) >= min_coverage:
-                return cand
+            if (matched / total) < req_cov:
+                continue
+            # Order sanity check: rejects reversed/scrambled pastes reusing the same characters (e.g. EDCBA vs ABCDE)
+            # while allowing genuine mid-sentence cursor insertions (LCS remains >= 0.55).
+            if total >= 5 and self.typed_seq:
+                lcs = _lcs_len(self.typed_seq, cand_norm)
+                if (lcs / total) < 0.55:
+                    continue
+            return cand
         return None
 
     def resolve(self, uia_text=None, min_coverage=MIN_COVERAGE, min_chars=MIN_CHARS):

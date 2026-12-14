@@ -84,7 +84,9 @@ def lookup(prefix, limit=8, match_case=True):
 
 
 def is_english_context(context):
-    """Return True when the trailing text before cursor is English prose/tokens."""
+    """Return True when the trailing text before cursor is genuine English prose
+    (not an isolated English technical term embedded in a Chinese sentence).
+    """
     if not context:
         return False
     tail = context.rstrip(" \t\r\n,.!?;:([{'\"-")
@@ -94,13 +96,17 @@ def is_english_context(context):
     if not m:
         return False
     token = m.group(1)
-    if len(token) >= 2:
-        return True
-    # Single-letter English words ("I", "a", "A") only count when not glued to CJK text.
-    if token in ('I', 'a', 'A'):
-        start = m.start(1)
-        if start == 0:
-            return True
-        prev = tail[start - 1]
-        return not ('\u4e00' <= prev <= '\u9fff')
-    return False
+    # Find the last CJK character in the recent context window.
+    last_cjk = -1
+    for i in range(len(tail) - 1, -1, -1):
+        if '\u4e00' <= tail[i] <= '\u9fff':
+            last_cjk = i
+            break
+    if last_cjk == -1:
+        # Pure non-CJK context (e.g. "I want to ", "Hello, ", "I ")
+        return len(token) >= 2 or token in ('I', 'a', 'A')
+    # After CJK text: a single isolated term (e.g. "这个 API ", "用 Python ") stays Chinese-first;
+    # 2+ consecutive English words (e.g. "用 GitHub Actions ", "写 Python code ") switch to English-first.
+    after_cjk = tail[last_cjk + 1:]
+    en_words = re.findall(r'[A-Za-z]+', after_cjk)
+    return len(en_words) >= 2
