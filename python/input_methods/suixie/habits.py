@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 """Aggregate public vocabulary counts only. No event sequence or text log."""
 from . import private_store
+from .paths import resolve_root
 from pathlib import Path
 import json,hashlib,re,threading
 
-ROOT=Path(r'E:\AI\local')
+ROOT=resolve_root()
 FILE=ROOT/'phrase_counts.dpapi'
 CODE_FILE=ROOT/'code_prefs.dpapi'
 MAX_CODE_PREFS=512

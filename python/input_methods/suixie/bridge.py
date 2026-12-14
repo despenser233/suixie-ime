@@ -83,9 +83,8 @@ class Bridge:
             self._fail_pending()
 
     def run(self):
-        root=Path(__file__).resolve().parents[4]
-        if not (root/'ime_worker.py').exists():
-            root=Path(r'E:\AI\local')
+        from .paths import resolve_root
+        root=resolve_root()
         python=root/'qwen35-env'/'Scripts'/'python.exe'
         worker=root/'ime_worker.py'
         if not python.exists() or not worker.exists(): return

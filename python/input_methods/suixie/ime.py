@@ -6,13 +6,12 @@ from .rime_engine import session
 
 from .bridge import Bridge
 from . import habits,rerank
+from .paths import resolve_root
 from collections import OrderedDict
 import queue,time,json,sys,threading
 from pathlib import Path
-SETTINGS=Path(r'E:\AI\local\settings.json')
-_ROOT=Path(__file__).resolve().parents[4]
-if not (_ROOT/'learning.py').exists():
-    _ROOT=Path(r'E:\AI\local')
+_ROOT=resolve_root()
+SETTINGS=_ROOT/'settings.json'
 if str(_ROOT) not in sys.path:
     sys.path.append(str(_ROOT))
 import learning,completions
