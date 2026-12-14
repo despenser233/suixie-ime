@@ -56,6 +56,22 @@ for ctx, code, rime_page, expected in [
 out_cfg = rerank.rerank([], [], code='configur', syllable=False, count=5, context='修改一下')
 assert out_cfg[0] == 'configuration', out_cfg
 
+# 4b. AI model proper nouns surface in Top-2 even in lowercase Chinese context
+for code, rime_page, pre, expected in [
+    ('gpt', ['高频头', '果皮筒'], 'g p t', 'GPT'),
+    ('qwen', ['请问', '全文'], 'q wen', 'Qwen'),
+    ('gemin', ['个民', '个'], 'ge min', 'Gemini'),
+    ('claud', ['欻啦', '刺啦'], 'c laud', 'Claude'),
+    ('opus', ['哦菩萨', '哦'], 'o pu s', 'Opus'),
+    ('lora', ['了哦热爱', '了哦'], 'l o r a', 'LoRA'),
+    ('relu', ['热炉', '热'], 're lu', 'ReLU'),
+]:
+    out = rerank.rerank([], rime_page, code=code, syllable=False, count=5, context='我用的是', preedit=pre)
+    ws = [x[0] if isinstance(x, list) else x for x in out]
+    assert expected in ws[:2], (code, ws)
+    if code == 'qwen':
+        assert ws[0] == '请问' and ws[1] == 'Qwen', ws
+
 # 5. Full IME keystroke integration
 tmp = tempfile.TemporaryDirectory()
 ime.SETTINGS = Path(tmp.name) / 'cfg'
