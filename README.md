@@ -17,12 +17,18 @@
 
 ## 新电脑一键部署（Windows）
 
-在**管理员 PowerShell** 中克隆仓库并运行一键脚本即可自动完成环境搭建、模型/词库/运行时下载与 PIME 插件同步：
+### 方式一：零命令双击安装（推荐，无需安装 Git）
+
+1. 打开 https://github.com/despenser233/suixie-ime → 点击绿色 **`Code`** → **`Download ZIP`** → 解压到任意文件夹；
+2. 双击目录中的 **`install.bat`**，在弹出的管理员权限提示中点「是」；
+3. 脚本会自动安装 Python（如缺失）、下载运行时/词库/Qwen3.5-2B 模型、安装并同步 PIME 输入法，完成后自动打开设置中心，按 `Win + 空格` 即可切换使用。
+
+### 方式二：PowerShell 命令行安装
 
 ```powershell
 git clone https://github.com/despenser233/suixie-ime.git
 cd suixie-ime
-powershell -ExecutionPolicy Bypass -File .\setup.ps1
+powershell -ExecutionPolicy Bypass -File .\setup.ps1 -HfMirror
 ```
 
 常用参数：

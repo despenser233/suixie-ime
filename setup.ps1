@@ -36,8 +36,9 @@ param(
     [switch]$SkipModel,
     [switch]$SkipPime,
     [switch]$HfMirror,
+    [switch]$Launch,
     [switch]$DryRun,
-    [string]$PythonExe = "python",
+    [string]$PythonExe = "",
     [string]$ModelUrl = ""
 )
 
@@ -100,24 +101,41 @@ if (-not $SyncOnly) {
     # 2. Ensure suixie-plugin source files exist
     Write-Step "2. Checking Suixie PIME plugin sources"
     if (-not (Test-Path (Join-Path $PluginSrc "ime.py"))) {
+        $subDir = Join-Path $Root "suixie-ime"
+        $pluginZipUrl = "https://github.com/despenser233/suixie-ime/archive/refs/heads/suixie-plugin.zip"
         if ($DryRun) {
-            Write-Host "[DryRun] Fetch origin/suixie-plugin and extract into suixie-ime\"
+            Write-Host "[DryRun] Fetch suixie-plugin (git archive or zip download) into $subDir"
         } else {
-            Push-Location $Root
-            try {
-                git fetch origin suixie-plugin
-                if ($LASTEXITCODE -ne 0) { throw "git fetch origin suixie-plugin failed" }
-                $subDir = Join-Path $Root "suixie-ime"
-                New-Item -ItemType Directory -Path $subDir -Force | Out-Null
-                $archiveZip = Join-Path $env:TEMP "suixie-plugin.zip"
-                git archive --format=zip -o $archiveZip origin/suixie-plugin
-                if ($LASTEXITCODE -ne 0) { throw "git archive origin/suixie-plugin failed" }
-                Expand-Archive -LiteralPath $archiveZip -DestinationPath $subDir -Force
-                Remove-Item $archiveZip -Force -ErrorAction SilentlyContinue
-                Write-Host "Extracted suixie-plugin into $subDir"
-            } finally {
-                Pop-Location
+            New-Item -ItemType Directory -Path $subDir -Force | Out-Null
+            $archiveZip = Join-Path $env:TEMP "suixie-plugin.zip"
+            $usedGit = $false
+            if ((Test-Path (Join-Path $Root ".git")) -and (Get-Command git -ErrorAction SilentlyContinue)) {
+                Push-Location $Root
+                try {
+                    git fetch origin suixie-plugin
+                    if ($LASTEXITCODE -eq 0) {
+                        git archive --format=zip -o $archiveZip origin/suixie-plugin
+                        if ($LASTEXITCODE -eq 0) {
+                            Expand-Archive -LiteralPath $archiveZip -DestinationPath $subDir -Force
+                            $usedGit = $true
+                        }
+                    }
+                } finally {
+                    Pop-Location
+                }
             }
+            if (-not $usedGit) {
+                Invoke-Download $pluginZipUrl $archiveZip
+                $tmpExtract = Join-Path $env:TEMP "suixie-plugin-extract"
+                if (Test-Path $tmpExtract) { Remove-Item $tmpExtract -Recurse -Force }
+                Expand-Archive -LiteralPath $archiveZip -DestinationPath $tmpExtract -Force
+                $inner = Get-ChildItem -Path $tmpExtract -Directory | Select-Object -First 1
+                if (-not $inner) { throw "Unexpected archive layout for suixie-plugin.zip" }
+                Copy-Item -Path (Join-Path $inner.FullName "*") -Destination $subDir -Recurse -Force
+                Remove-Item $tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            Remove-Item $archiveZip -Force -ErrorAction SilentlyContinue
+            Write-Host "Extracted suixie-plugin into $subDir"
         }
     } else {
         Write-Host "Plugin sources already present at $PluginSrc"
@@ -126,10 +144,32 @@ if (-not $SyncOnly) {
     # 3. Create Python venv and install requirements
     Write-Step "3. Setting up Python virtual environment ($VenvDir)"
     if (-not (Test-Path $VenvPy)) {
+        if (-not $PythonExe) {
+            foreach ($cand in @("python", "py")) {
+                $cmd = Get-Command $cand -ErrorAction SilentlyContinue
+                if ($cmd) { $PythonExe = $cand; break }
+            }
+        }
+        if (-not $PythonExe) {
+            if ($DryRun) {
+                Write-Host "[DryRun] Python not found; would install Python 3.12 via winget"
+            } elseif (Get-Command winget -ErrorAction SilentlyContinue) {
+                Write-Host "Python not found. Installing Python 3.12 via winget..."
+                & winget install -e --id Python.Python.3.12 --accept-package-agreements --accept-source-agreements
+                $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
+                $PythonExe = "python"
+            } else {
+                throw "Python 3.10+ not found. Please install Python 3.12 from https://www.python.org/downloads/ (check 'Add python.exe to PATH') and re-run."
+            }
+        }
         if ($DryRun) {
             Write-Host "[DryRun] $PythonExe -m venv $VenvDir"
         } else {
-            & $PythonExe -m venv $VenvDir
+            if ($PythonExe -eq "py") {
+                & py -3 -m venv $VenvDir
+            } else {
+                & $PythonExe -m venv $VenvDir
+            }
             if ($LASTEXITCODE -ne 0) { throw "Failed to create venv with $PythonExe" }
         }
     } else {
@@ -297,3 +337,9 @@ if (-not $SkipPime) {
 Write-Step "Done!"
 Write-Host "Launch settings center: $Root\desktop-predict.bat"
 Write-Host "Press Win + Space to switch to Suixie Pinyin."
+if ($Launch -and -not $DryRun) {
+    $launcher = Join-Path $Root "desktop-predict.bat"
+    if (Test-Path $launcher) {
+        Start-Process -FilePath $launcher -WorkingDirectory $Root
+    }
+}
