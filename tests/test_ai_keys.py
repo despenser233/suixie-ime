@@ -69,8 +69,9 @@ assert s.context=='我觉得我觉得'
 assert press(13) is None
 assert s.context==''
 for c in b'ZAI': press(c)
-assert press(65,'A',shift=True)=='在A'
-assert press(73,'I',shift=True) is None and s.context=='在AI'
+assert press(65,'A',shift=True)=='在' and s.eng_mode and s.code=='A'
+assert press(73,'I',shift=True) is None and s.code=='AI'
+assert press(32)=='AI' and s.context=='在AI'
 s.display(['甲','乙'])
 assert press(17,ctrl=True,up=False) is None
 assert press(65,'a',ctrl=True,up=True) is None

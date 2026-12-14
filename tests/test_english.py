@@ -1,0 +1,144 @@
+"""Unit and integration tests for English composing, context bias, and built-in dictionary."""
+import queue
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import _paths
+_paths.setup(sys.argv[1] if len(sys.argv) > 1 else None)
+
+from input_methods.suixie import en_dict, ime, rerank
+
+
+# 1. Built-in English dictionary prefix lookup and case adaptation
+assert en_dict.lookup('configur')[0] == 'configuration'
+assert 'authentication' in en_dict.lookup('authenti')
+assert en_dict.lookup('kubern')[0] == 'Kubernetes'
+assert en_dict.lookup('Pyth')[0] == 'Python'
+assert en_dict.lookup('CONFIG')[0] == 'CONFIG' and 'CONFIGURATION' in en_dict.lookup('CONFIG')
+assert en_dict.lookup('iO')[0] == 'iOS'
+assert en_dict.lookup('GitH')[0] == 'GitHub'
+
+# 2. English context detector
+for ctx in ('I want to ', 'Hello, ', 'use Python ', 'I ', 'a '):
+    assert en_dict.is_english_context(ctx), ctx
+for ctx in ('', '我觉得', '这是A', '第1个', '你好，'):
+    assert not en_dict.is_english_context(ctx), ctx
+
+# 3. Rerank: English context prefers English over ambiguous Chinese syllables
+for code, rime_page in [
+    ('go', ['狗', '够', '购']),
+    ('he', ['和', '喝', '合']),
+    ('me', ['么', '默']),
+    ('an', ['按', '安', '暗']),
+    ('in', ['因', '音']),
+]:
+    out_en = rerank.rerank([], rime_page, code=code, syllable=True, count=5, context='I want to ')
+    w_en = [x[0] if isinstance(x, list) else x for x in out_en]
+    assert w_en[0] == code, (code, w_en)
+
+    out_zh = rerank.rerank([], rime_page, code=code, syllable=True, count=5, context='我觉得')
+    w_zh = [x[0] if isinstance(x, list) else x for x in out_zh]
+    assert w_zh[0] == rime_page[0], (code, w_zh)
+
+# 4. Rerank: long multi-token English word fallback when Rime returns empty
+out_cfg = rerank.rerank([], [], code='configur', syllable=False, count=5, context='修改一下')
+assert out_cfg[0] == 'configuration', out_cfg
+
+# 5. Full IME keystroke integration
+tmp = tempfile.TemporaryDirectory()
+ime.SETTINGS = Path(tmp.name) / 'cfg'
+ime.SETTINGS.write_text('{"learning":0,"probability":1,"count":5}')
+
+
+class Mock:
+    def submit(self, text):
+        q = queue.Queue()
+        q.put([])
+        return q
+
+
+ime._worker = Mock()
+s = ime.SuixieTextService(object())
+s.handleRequest(dict(method='onActivate', isKeyboardOpen=True))
+
+
+def press(k, ch='', shift=False, caps=False, ctrl=False, up=True):
+    st = [0] * 256
+    if shift:
+        st[16] = 128
+    if ctrl:
+        st[17] = 128
+    if caps:
+        st[20] = 1
+    ev = dict(method='filterKeyDown', keyCode=k, charCode=ord(ch) if ch else 0,
+              repeatCount=1, scanCode=0, isExtended=False, keyStates=st)
+    if not s.handleRequest(ev)['return']:
+        return None
+    r = s.handleRequest(dict(ev, method='onKeyDown'))
+    if up:
+        ev2 = dict(ev, method='filterKeyUp')
+        if s.handleRequest(ev2)['return']:
+            s.handleRequest(dict(ev, method='onKeyUp'))
+    return r.get('commitString')
+
+
+# 5a. Uppercase Shift+P + yth + Space -> Python (no premature commit on P!)
+assert press(ord('P'), 'P', shift=True) is None
+assert s.eng_mode and s.code == 'P' and s.words[0] == 'P'
+assert press(ord('Y'), 'y') is None
+assert press(ord('T'), 't') is None
+assert press(ord('H'), 'h') is None
+assert s.code == 'Pyth' and s.words[0] == 'Python'
+assert press(32) == 'Python'
+assert not s.eng_mode and not s.code
+
+# 5b. Single uppercase letter Shift+A + Space -> A
+assert press(ord('A'), 'A', shift=True) is None
+assert s.eng_mode and s.words[0] == 'A'
+assert press(32) == 'A'
+
+# 5c. Mid-word Shift uppercase: GitHub
+for ch, sh in [('G', True), ('i', False), ('t', False), ('H', True), ('u', False), ('b', False)]:
+    assert press(ord(ch.upper()), ch, shift=sh) is None
+assert s.code == 'GitHub' and s.words[0] == 'GitHub'
+assert press(32) == 'GitHub'
+
+# 5d. Lowercase-to-uppercase mid-word transition: i + Shift+O + Shift+S -> iOS
+assert press(ord('I'), 'i') is None
+assert press(ord('O'), 'O', shift=True) is None
+assert press(ord('S'), 'S', shift=True) is None
+assert s.eng_mode and s.code == 'iOS' and s.words[0] == 'iOS'
+assert press(13) == 'iOS'
+
+# 5e. Backspace exits eng_mode cleanly
+assert press(ord('P'), 'P', shift=True) is None
+assert press(8) is None
+assert not s.eng_mode and not s.code
+
+# 5f. CapsLock ON passes through directly (does not enter eng_mode)
+assert press(ord('A'), 'A', caps=True) is None
+assert not s.eng_mode and not s.code
+
+# 5g. Lowercase long English word fallback with AI off: configur + Space -> configuration
+s.clear()
+s.options['ai'] = 0
+for ch in 'configur':
+    assert press(ord(ch.upper()), ch) is None
+assert s.words[0] == 'configuration', s.words
+assert press(32) == 'configuration'
+
+# 5h. English context + lowercase ambiguous word: "I want to " + go + Space -> go
+s.clear()
+s.options['ai'] = 1
+s.context = 'I want to '
+s.last_commit = time.monotonic()
+for ch in 'go':
+    assert press(ord(ch.upper()), ch) is None
+assert s.words[0] == 'go', s.words
+assert press(32) == 'go'
+
+s.onDeactivate()
+tmp.cleanup()
+print('PASS test_english')
