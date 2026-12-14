@@ -5,6 +5,7 @@ from itertools import product
 import math
 from pathlib import Path
 import time
+from . import en_dict
 
 ENABLED = True
 DYNAMIC_ENABLED = True
@@ -424,18 +425,43 @@ def _dynamic_weights(base_weights, ai_conf):
     return (w_ai, w_rime, w_py, w_pers, w_rec, w_len)
 
 
+@lru_cache(maxsize=1)
+def _valid_syllables():
+    syls = set()
+    for rs in _char_pinyins().values():
+        syls.update(rs)
+    return syls
+
+
+def is_rime_unsegmented(preedit):
+    """Return True when Rime's preedit contains a 2+ letter chunk that is not a valid pinyin syllable."""
+    if not preedit:
+        return False
+    syls = _valid_syllables()
+    for seg in preedit.lower().replace("'", ' ').replace('ü', 'v').replace('ve', 'ue').split():
+        if len(seg) >= 2 and seg.isascii() and seg.isalpha() and seg not in syls:
+            return True
+    return False
+
+
 def rerank(items, rime_page, code='', syllable=False, count=5, context='',
-           memory=None, learning_on=False, now=None, dynamic=None):
+           memory=None, learning_on=False, now=None, dynamic=None, preedit=''):
     """Merge and rerank Rime page and AI cached items without dropping missing-prob Rime candidates."""
-    if not items and not rime_page:
+    if not items and not rime_page and len(code or '') < 2:
         return []
     dynamic_on = DYNAMIC_ENABLED if dynamic is None else bool(dynamic)
     norm_code = (code or '').lower().replace('ü', 'v').replace('ve', 'ue')
+    eng_ctx = en_dict.is_english_context(context)
+    unsegmented = is_rime_unsegmented(preedit)
     is_syllable = bool(
         syllable or (rime_page and len(rime_page[0]) == 1 and norm_code in _char_pinyins().get(rime_page[0], ()))
     )
+    dict_words = []
+    if norm_code.isascii() and norm_code.isalpha() and len(norm_code) >= 2 and (not rime_page or eng_ctx or unsegmented):
+        dict_words = en_dict.lookup(norm_code, limit=count, match_case=False)
+    eng_boost = eng_ctx or (unsegmented and bool(dict_words))
     recalled = memory.recall(code, min_hits=2, limit=3) if (learning_on and memory is not None and code) else []
-    pinned = rime_page[:1] if (is_syllable and rime_page and len(rime_page[0]) == 1) else []
+    pinned = rime_page[:1] if (not eng_boost and is_syllable and rime_page and len(rime_page[0]) == 1) else []
     pinned_set = set(pinned)
 
     # Filter low-probability (<0.01%) suggestions when Rime already has Chinese candidates.
@@ -443,13 +469,13 @@ def rerank(items, rime_page, code='', syllable=False, count=5, context='',
         it for it in (items or [])
         if isinstance(it, (list, tuple)) and len(it) >= 2 and isinstance(it[1], (int, float))
         and it[0] not in pinned_set
-        and (it[1] >= 0.0001 or (not rime_page and it[0].lstrip().isascii()))
+        and (it[1] >= 0.0001 or ((not rime_page or eng_boost) and it[0].lstrip().isascii()))
     ]
     has_mem_hit = bool(
         recalled or (learning_on and memory is not None and any(memory.score(code, w, context, now)[0] > 0.0 for w in rime_page))
     )
     if not filtered_ai:
-        if not has_mem_hit:
+        if not has_mem_hit and not dict_words:
             return list(rime_page)[:count] if rime_page else []
 
     english = bool(filtered_ai) and all(it[0].lstrip().isascii() for it in filtered_ai)
@@ -466,8 +492,8 @@ def rerank(items, rime_page, code='', syllable=False, count=5, context='',
         ]
         ai_conf = _ai_confidence(matched_probs)
         if ai_conf < LOW_CONFIDENCE_THRESHOLD:
-            # Low-confidence AI falls back to Rime (still honoring personal memory if enabled).
-            if not has_mem_hit:
+            # Low-confidence AI falls back to Rime (still honoring personal memory or English context).
+            if not has_mem_hit and not (eng_boost and dict_words):
                 return list(rime_page)[:count]
             filtered_ai = []
 
@@ -479,11 +505,18 @@ def rerank(items, rime_page, code='', syllable=False, count=5, context='',
         # Pure AI/English candidates when Rime has no candidates.
         pool = []
         seen = set()
+        seen_lower = set()
         for seq, it in enumerate(filtered_ai):
             k = it[0].lstrip()
             if k not in seen:
                 seen.add(k)
+                seen_lower.add(k.lower())
                 pool.append((it[0], it[1], None, seq))
+        for w in dict_words:
+            if w.lower() not in seen_lower:
+                seen.add(w)
+                seen_lower.add(w.lower())
+                pool.append((w, None, None, len(pool)))
         for ch in single_defaults:
             if ch not in seen:
                 seen.add(ch)
@@ -495,7 +528,7 @@ def rerank(items, rime_page, code='', syllable=False, count=5, context='',
                     seen.add(k)
                     pool.append((w, None, None, len(pool)))
         if not single_defaults and (not learning_on or memory is None):
-            return [[w, p] for w, p, _, _ in pool[:count]]
+            return [[w, p] if p is not None else w for w, p, _, _ in pool[:count]]
     else:
         pool_map = {}
         order = []
@@ -516,6 +549,13 @@ def rerank(items, rime_page, code='', syllable=False, count=5, context='',
             else:
                 pool_map[k] = [w, p, None, len(order)]
                 order.append(k)
+        if dict_words:
+            ascii_lower = {k.lower() for k in pool_map if k.isascii()}
+            for w in dict_words:
+                if w.lower() not in ascii_lower and w not in pool_map:
+                    ascii_lower.add(w.lower())
+                    pool_map[w] = [w, None, None, len(order)]
+                    order.append(w)
         for w in recalled:
             if w in pinned_set:
                 continue
@@ -541,7 +581,7 @@ def rerank(items, rime_page, code='', syllable=False, count=5, context='',
         used_single_prior = False
         if ai_prob is not None:
             ai_norm = max(0.20, min(1.0, 1.0 + math.log10(max(1e-5, ai_prob)) / 5.0))
-            ai_scale = 0.30 if (is_syllable and rime_page and w.lstrip().isascii() and ai_prob < 0.20) else 1.0
+            ai_scale = 0.30 if (is_syllable and rime_page and w.lstrip().isascii() and ai_prob < 0.20 and not eng_boost) else 1.0
             score += w_ai * ai_scale * ai_norm
         elif single_defaults and w.lstrip() in single_defaults:
             used_single_prior = True
@@ -550,6 +590,12 @@ def rerank(items, rime_page, code='', syllable=False, count=5, context='',
                 score += w_ai * (0.79 if w.lstrip() == '的' else 0.66)
             else:
                 score += w_ai * 0.62
+        if eng_boost and w.lstrip().isascii():
+            wl = w.lstrip().lower()
+            if wl == norm_code:
+                score += 0.36
+            elif wl.startswith(norm_code):
+                score += 0.24
         if rime_rank is not None and not used_single_prior:
             rime_norm = (rime_n - rime_rank) / rime_n
             score += w_rime * rime_norm

@@ -5,7 +5,7 @@ from keycodes import VK_CONTROL,VK_MENU,VK_CAPITAL,VK_SHIFT,VK_TAB,VK_BACK,VK_ES
 from .rime_engine import session
 
 from .bridge import Bridge
-from . import habits,rerank
+from . import habits,rerank,en_dict
 from .paths import resolve_root
 from collections import OrderedDict
 import queue,time,json,sys,threading
@@ -199,6 +199,7 @@ class SuixieTextService(TextService):
         self.options={}
         self.stamp=-1
         self.initial_menu=False
+        self.eng_mode=False
         self.rime_page=[]
         self.initials={}
         self.last_commit=0
@@ -480,13 +481,14 @@ class SuixieTextService(TextService):
             if not pinned and len(ranked)==len(items): return items
             used=set(pinned+[it[0] for it in ranked])
             return (pinned+ranked+[w for w in page if w not in used])[:self.options.get('count',5)]
-        if not items and not page: return []
         code=self.code.lower().replace(' ','').replace("'",'')
+        if not items and not page and len(code)<2: return []
         recent=time.monotonic()-self.last_commit<CONTEXT_TIMEOUT
         ctx=self.context if recent else ''
         return rerank.rerank(items,page,code=code,syllable=syllable,count=self.options.get('count',5),
                              context=ctx,memory=self.memory,learning_on=bool(self.options.get('learning',0)),
-                             dynamic=bool(rerank.DYNAMIC_ENABLED and self.options.get('dynamic_rerank',1)))
+                             dynamic=bool(rerank.DYNAMIC_ENABLED and self.options.get('dynamic_rerank',1)),
+                             preedit=self.code)
 
     def display(self,words):
         words=words[:self.options.get('count',5)]
@@ -498,7 +500,7 @@ class SuixieTextService(TextService):
         has_ai=any(isinstance(w,list) for w in words)
         # A reranked page can contain native entries or recalled personal entries.
         reordered=bool(self.rime_page and self.words!=self.rime_page[:len(words)])
-        self.initial_menu=bool(self.code and (has_ai or reordered))
+        self.initial_menu=bool(self.code and (has_ai or reordered or self.eng_mode or not self.rime_page))
         self.native_indices=[self.rime_page.index(w[0] if isinstance(w,list) else w)
                              if self.initial_menu and (w[0] if isinstance(w,list) else w) in self.rime_page
                              else None for w in words]
@@ -525,7 +527,55 @@ class SuixieTextService(TextService):
         self.context=''
         self.refresh_key=None
         self.code=''
+        self.eng_mode=False
+        self.rime_page=[]
         self.display([])
+
+    def _update_english_candidates(self):
+        raw=self.code
+        low=raw.lower()
+        count=self.options.get('count',5)
+        now=time.monotonic()
+        recent=now-self.last_commit<CONTEXT_TIMEOUT
+        context=self.context if recent else ''
+        if recent and not self.initials:
+            self._poll_prefetch()
+        ai_hits=[]
+        if self.options.get('ai',1):
+            if len(low)==1 and recent and self.initials:
+                src=self.initials.get(low) or []
+                ai_hits=[it for it in src if isinstance(it,(list,tuple)) and it[0].lstrip().isascii()]
+            elif isinstance(self.predict,Bridge) and self.predict.ready.is_set() and (not context or self.initials):
+                job=self.predict.submit(dict(context=context,spelling=low,mode=self.options.get('mode',2),
+                                             mixed=True,count=count))
+                try:
+                    if job is not None:
+                        result=job.get(timeout=.030)
+                        items=result['items'] if isinstance(result,dict) else (result or [])
+                        ai_hits=[it for it in items if isinstance(it,(list,tuple)) and it[0].lstrip().isascii()]
+                except queue.Empty:
+                    pass
+        dict_hits=en_dict.lookup(raw,limit=count,match_case=True)
+        out=[]
+        seen=set()
+        if len(raw)==1:
+            out.append(raw)
+            seen.add(raw.lower())
+        for it in ai_hits:
+            w=en_dict.adapt_case(it[0],raw)
+            kl=w.lstrip().lower()
+            if kl not in seen:
+                seen.add(kl)
+                out.append([w,it[1]])
+        for w in dict_hits:
+            kl=w.lower()
+            if kl not in seen:
+                seen.add(kl)
+                out.append(w)
+        if raw.lower() not in seen:
+            out.append(raw)
+        self.rime_page=[]
+        self.display(out[:count])
 
     def _learn_committed(self,word):
         if word.isascii() and word.isalpha() and 3<=len(word)<=32:
@@ -593,7 +643,9 @@ class SuixieTextService(TextService):
         if self.client is not None and not self.keyboardOpen: return False
         if k in (VK_SHIFT,0xa0,0xa1): return False
         if not any(e.isKeyDown(v) for v in (VK_CONTROL,VK_MENU,91,92)):
-            if 65<=k<=90 and (e.isKeyDown(VK_SHIFT) or e.isKeyToggled(VK_CAPITAL)):
+            if 65<=k<=90 and e.isKeyDown(VK_SHIFT) and not e.isKeyToggled(VK_CAPITAL):
+                return True
+            if 65<=k<=90 and e.isKeyToggled(VK_CAPITAL):
                 if self.code: return True
             if not e.isKeyToggled(VK_CAPITAL):
                 ch=symbol(e)
@@ -733,13 +785,47 @@ class SuixieTextService(TextService):
         mode=self.options.get('mode',2)
         ch=symbol(e)
         selection=49<=k<49+len(self.words) and not e.isKeyDown(VK_SHIFT)
-        spelling_key=self.code and k in (0xbd,0xbb,0xde) and not e.isKeyDown(VK_SHIFT)
+        spelling_key=self.code and not self.eng_mode and k in (0xbd,0xbb,0xde) and not e.isKeyDown(VK_SHIFT)
         if ch and not selection and not spelling_key:
             return self.commit_literal(ch,k)
-        if 65<=k<=90 and (e.isKeyDown(VK_SHIFT) or e.isKeyToggled(VK_CAPITAL)) and not any(e.isKeyDown(v) for v in (VK_CONTROL,VK_MENU,91,92)):
+        if 65<=k<=90 and e.isKeyDown(VK_SHIFT) and not e.isKeyToggled(VK_CAPITAL) and not any(e.isKeyDown(v) for v in (VK_CONTROL,VK_MENU,91,92)):
+            self.after_number=False
+            if len(self.code)>=96: return True
+            if self.code and not self.eng_mode:
+                if self.words:
+                    text=self.words[self.index]
+                    now=time.monotonic()
+                    prefix=self.context if now-self.last_commit<CONTEXT_TIMEOUT else ''
+                    self.clear()
+                    self.setCommitString(text)
+                    self.append_sentence(text)
+                    if self.options.get('learning',0):
+                        self._learn_committed(text)
+                    if self.options.get('ai',1):
+                        self.context=(prefix+text)[-self.options.get('context',128):]
+                        self.last_commit=now
+                else:
+                    if self.rime: self.rime.step('clear')
+                    self.code=self.code.replace(' ','').replace("'",'')
+            self.eng_mode=True
+            self.code+=chr(k)
+            self._update_english_candidates()
+            return True
+        if 65<=k<=90 and e.isKeyToggled(VK_CAPITAL) and not any(e.isKeyDown(v) for v in (VK_CONTROL,VK_MENU,91,92)):
             upper=bool(e.isKeyDown(VK_SHIFT))^bool(e.isKeyToggled(VK_CAPITAL))
             return self.commit_literal(chr(k) if upper else chr(k+32),k)
         self.after_number=False
+        if self.eng_mode and (65<=k<=90 or k==VK_BACK):
+            if k==VK_BACK:
+                self.code=self.code[:-1]
+                if not self.code:
+                    self.clear()
+                    return True
+            else:
+                if len(self.code)>=96: return True
+                self.code+=chr(k+32)
+            self._update_english_candidates()
+            return True
         if 65<=k<=90 or k in (VK_BACK,0x21,0x22,0xbd,0xbb,0xde):
             if 65<=k<=90 and len(self.code)>=96: return True
             sym={VK_BACK:0xff08,0x21:0xff55,0x22:0xff56,0xbd:0xff55,0xbb:0xff56,0xde:39}.get(k,k+32)
@@ -774,13 +860,21 @@ class SuixieTextService(TextService):
                                 words=result
                     except queue.Empty:
                         pass
-                if stage1_items is None and context and code.isascii() and code.isalpha():
-                    cached_items=self._merge_mt_cache([],context,now)
+                if stage1_items is None and code.isascii() and code.isalpha():
+                    cached_items=self._merge_mt_cache([],context,now) if context else []
                     if cached_items:
                         syl=bool(self.rime_page and len(self.rime_page[0])==1 and code in rerank._char_pinyins().get(self.rime_page[0],()))
                         words=self.mixed_candidates(cached_items,syl)
+                    elif len(code)>=2 and (not self.rime_page or en_dict.is_english_context(context) or rerank.is_rime_unsegmented(self.code)):
+                        words=self.mixed_candidates([])
                 if context and code.isascii() and code.isalpha() and self.rime_page:
                     self._schedule_mt_scoring(context,code,stage1_items)
+            elif not committed and (65<=k<=90 or k==VK_BACK) and (not self.rime_page or rerank.is_rime_unsegmented(self.code)):
+                code=self.code.lower().replace(' ','').replace("'",'')
+                if code.isascii() and code.isalpha() and len(code)>=2:
+                    dict_hits=en_dict.lookup(code,limit=self.options.get('count',5),match_case=False)
+                    if dict_hits:
+                        words=dict_hits
             self.display(words)
             if committed:
                 self.setCommitString(committed)
