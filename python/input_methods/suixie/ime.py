@@ -788,9 +788,15 @@ class SuixieTextService(TextService):
             self.context=(prefix+text+out)[-self.options.get('context',128):]
             self.last_commit=now
             self._ctx_ver+=1
-            # Silently prefetch distribution + initials after Chinese punctuation/quotes (skip digits/decimals/ASCII letters).
+            # Mid-sentence punctuation (，、：；) pops up AI next-word predictions immediately;
+            # sentence-ending punctuation and quotes silently prefetch initials without popping up.
             if not is_decimal and not ch.isalnum() and (ch in PUNCT or ch in QUOTES):
-                self._start_prefetch(self.context,self._ctx_ver)
+                if self.predict and out in '，、：；':
+                    payload={'context':self.context} if isinstance(self.predict,Bridge) else self.context
+                    self.pending=self.predict.submit(payload)
+                    if self.pending is not None: self.refresh_key=k
+                else:
+                    self._start_prefetch(self.context,self._ctx_ver)
         return True
 
     def onKeyDown(self,e):
@@ -798,7 +804,10 @@ class SuixieTextService(TextService):
         self.pending=self.refresh_key=self.dismiss_key=None
         k=e.keyCode
         if not self.code and (k==VK_RETURN or dismiss is not None):
+            saved_ctx=self.context if dismiss in (VK_BACK,VK_SPACE) else ''
             self.clear()
+            if saved_ctx:
+                self.context=saved_ctx
             return False  # pass the original key through to the application
         mode=self.options.get('mode',2)
         ch=symbol(e)
