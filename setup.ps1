@@ -188,17 +188,26 @@ if (-not $SyncOnly) {
         Write-Host "Virtualenv already exists: $VenvPy"
     }
     if ($DryRun) {
-        Write-Host "[DryRun] pip install -r requirements.txt"
+        Write-Host "[DryRun] Check runtime imports (numpy, PIL, PySide6, comtypes); install requirements.txt if missing"
         if ($WithTrain) { Write-Host "[DryRun] pip install torch (cu118) + requirements-train.txt" }
     } else {
-        & $VenvPy -m pip install --upgrade pip
-        & $VenvPy -m pip install -r (Join-Path $Root "requirements.txt")
-        if ($LASTEXITCODE -ne 0) { throw "pip install requirements.txt failed" }
-        if ($WithTrain) {
-            Write-Host "Installing optional LoRA training dependencies (CUDA PyTorch + transformers + gguf)..."
-            & $VenvPy -m pip install torch --index-url https://download.pytorch.org/whl/cu118
-            & $VenvPy -m pip install -r (Join-Path $Root "requirements-train.txt")
-            if ($LASTEXITCODE -ne 0) { throw "pip install requirements-train.txt failed" }
+        $PipMirrorArgs = if ($HfMirror) { @("-i", "https://pypi.tuna.tsinghua.edu.cn/simple") } else { @() }
+        $checkCode = "import sys; sys.path[:0]=[r'$Root\ui-runtime', r'$Root\desktop-deps']; import numpy, PIL, PySide6, comtypes"
+        & $VenvPy -c $checkCode 2>$null
+        $HasDeps = ($LASTEXITCODE -eq 0)
+        if ($HasDeps -and -not $WithTrain) {
+            Write-Host "Core Python dependencies already available; skipping pip install."
+        } else {
+            if (-not $HasDeps) {
+                & $VenvPy -m pip install @PipMirrorArgs -r (Join-Path $Root "requirements.txt")
+                if ($LASTEXITCODE -ne 0) { throw "pip install requirements.txt failed" }
+            }
+            if ($WithTrain) {
+                Write-Host "Installing optional LoRA training dependencies (CUDA PyTorch + transformers + gguf)..."
+                & $VenvPy -m pip install torch --index-url https://download.pytorch.org/whl/cu118
+                & $VenvPy -m pip install @PipMirrorArgs -r (Join-Path $Root "requirements-train.txt")
+                if ($LASTEXITCODE -ne 0) { throw "pip install requirements-train.txt failed" }
+            }
         }
     }
 
@@ -210,7 +219,8 @@ if (-not $SyncOnly) {
             Write-Host "[DryRun] pip install pinyin2hanzi==0.1.1 --target $VendorDir"
         } else {
             New-Item -ItemType Directory -Path $VendorDir -Force | Out-Null
-            & $VenvPy -m pip install "pinyin2hanzi==0.1.1" --target $VendorDir --no-deps
+            $PipMirrorArgs = if ($HfMirror) { @("-i", "https://pypi.tuna.tsinghua.edu.cn/simple") } else { @() }
+            & $VenvPy -m pip install @PipMirrorArgs "pinyin2hanzi==0.1.1" --target $VendorDir --no-deps
             if ($LASTEXITCODE -ne 0) { throw "Failed to install pinyin2hanzi==0.1.1" }
         }
     } else {
