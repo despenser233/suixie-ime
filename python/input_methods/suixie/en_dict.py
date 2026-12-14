@@ -1,13 +1,21 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 """Lightweight built-in English prefix dictionary and English-context detector."""
 from bisect import bisect_left
+from collections import Counter
 from pathlib import Path
 import re
+from .paths import resolve_root
 
 _DICT_FILE = Path(__file__).parent / 'en_words.txt'
+USER_DICT_FILE = resolve_root() / 'user_en_words.txt'
 _ENTRIES = None
 _LOWER_KEYS = None
+_USER_STAMP = -1
+_USER_ENTRIES = []
+_USER_KEYS = []
 _TRAILING_EN = re.compile(r'([A-Za-z]+)$')
+_TERM_RE = re.compile(r'(?<![A-Za-z0-9_./:-])[A-Za-z][A-Za-z0-9._-]{2,23}(?![A-Za-z0-9_])')
+_SENSITIVE_EN = re.compile(r'password|secret|token|apikey|api_key|passcode|cookie|bearer|private', re.I)
 
 
 def _load():
@@ -25,6 +33,74 @@ def _load():
     _ENTRIES = entries
     _LOWER_KEYS = [e[0] for e in entries]
     return _ENTRIES, _LOWER_KEYS
+
+
+def _load_user():
+    global _USER_STAMP, _USER_ENTRIES, _USER_KEYS
+    try:
+        stamp = USER_DICT_FILE.stat().st_mtime_ns
+    except OSError:
+        if _USER_STAMP != -1:
+            _USER_STAMP = -1
+            _USER_ENTRIES = []
+            _USER_KEYS = []
+        return _USER_ENTRIES, _USER_KEYS
+    if stamp == _USER_STAMP:
+        return _USER_ENTRIES, _USER_KEYS
+    entries = []
+    try:
+        with USER_DICT_FILE.open(encoding='utf-8-sig') as f:
+            for rank, line in enumerate(f):
+                w = line.strip()
+                if w and w.isascii():
+                    entries.append((w.lower(), rank, w))
+    except OSError:
+        return _USER_ENTRIES, _USER_KEYS
+    entries.sort(key=lambda x: (x[0], x[1]))
+    _USER_STAMP = stamp
+    _USER_ENTRIES = entries
+    _USER_KEYS = [e[0] for e in entries]
+    return _USER_ENTRIES, _USER_KEYS
+
+
+def promote_from_text(text, min_hits=2, max_words=2000):
+    """Extract high-frequency English/model terms (>= min_hits) and write to user_en_words.txt."""
+    if not text:
+        return []
+    total_counts = Counter()
+    case_counts = {}
+    for raw in _TERM_RE.findall(text):
+        w = raw.strip('._-')
+        if len(w) < 3 or len(w) > 24 or not w[0].isalpha():
+            continue
+        if _SENSITIVE_EN.search(w):
+            continue
+        # Skip pure hex-like or overly numeric IDs
+        alpha_n = sum(1 for c in w if c.isalpha())
+        if alpha_n < 2:
+            continue
+        low = w.lower()
+        total_counts[low] += 1
+        cc = case_counts.setdefault(low, Counter())
+        cc[w] += 1
+    promoted = []
+    for low, cnt in total_counts.most_common():
+        if cnt < min_hits:
+            break
+        best = case_counts[low].most_common(1)[0][0]
+        promoted.append(best)
+        if len(promoted) >= max_words:
+            break
+    try:
+        if promoted:
+            tmp = USER_DICT_FILE.with_name(USER_DICT_FILE.name + '.tmp')
+            tmp.write_text(''.join(w + '\n' for w in promoted), encoding='utf8')
+            tmp.replace(USER_DICT_FILE)
+        else:
+            USER_DICT_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return promoted
 
 
 def adapt_case(word, prefix):
@@ -53,27 +129,37 @@ def adapt_case(word, prefix):
 
 
 def lookup(prefix, limit=8, match_case=True):
-    """Return up to `limit` frequency-ranked English completions for `prefix`."""
+    """Return up to `limit` frequency-ranked English completions for `prefix` (user-promoted terms first)."""
     if not prefix or not prefix.isascii() or not prefix.isalpha():
         return []
     entries, keys = _load()
+    u_entries, u_keys = _load_user()
     low = prefix.lower()
+    has_upper = any(c.isupper() for c in prefix)
+    merged = []
+    if u_entries:
+        ulo = bisect_left(u_keys, low)
+        uhi = bisect_left(u_keys, low + '{')
+        for e in u_entries[ulo:uhi]:
+            merged.append((0, e[0], e[1], e[2]))
     lo = bisect_left(keys, low)
     hi = bisect_left(keys, low + '{')
-    if lo >= hi:
+    for e in entries[lo:hi]:
+        merged.append((1, e[0], e[1], e[2]))
+    if not merged:
         return []
-    has_upper = any(c.isupper() for c in prefix)
     matches = sorted(
-        entries[lo:hi],
+        merged,
         key=lambda x: (
-            0 if (has_upper and x[2].startswith(prefix)) else 1,
-            0 if x[0] == low else 1,
-            x[1],
+            0 if (has_upper and x[3].startswith(prefix)) else 1,
+            0 if x[1] == low else 1,
+            x[0],
+            x[2],
         ),
     )
     out = []
     seen = set()
-    for _, _, display in matches:
+    for _, _, _, display in matches:
         w = adapt_case(display, prefix) if match_case else display
         if w not in seen:
             seen.add(w)
@@ -84,20 +170,36 @@ def lookup(prefix, limit=8, match_case=True):
 
 
 def lookup_proper(prefix, limit=3):
-    """Return canonical proper nouns/acronyms (entries containing uppercase letters) matching `prefix`."""
+    """Return canonical proper nouns/acronyms or user-promoted high-frequency English terms matching `prefix`."""
     if not prefix or len(prefix) < 3 or not prefix.isascii() or not prefix.isalpha():
         return []
     entries, keys = _load()
+    u_entries, u_keys = _load_user()
     low = prefix.lower()
+    matches = []
+    if u_entries:
+        ulo = bisect_left(u_keys, low)
+        uhi = bisect_left(u_keys, low + '{')
+        for e in u_entries[ulo:uhi]:
+            matches.append((0, e[0], e[1], e[2]))
     lo = bisect_left(keys, low)
     hi = bisect_left(keys, low + '{')
-    if lo >= hi:
-        return []
-    matches = [e for e in entries[lo:hi] if any(c.isupper() for c in e[2])]
+    for e in entries[lo:hi]:
+        if any(c.isupper() for c in e[2]):
+            matches.append((1, e[0], e[1], e[2]))
     if not matches:
         return []
-    matches.sort(key=lambda x: (0 if x[0] == low else 1, x[1]))
-    return [m[2] for m in matches[:limit]]
+    matches.sort(key=lambda x: (0 if x[1] == low else 1, x[0], x[2]))
+    out = []
+    seen = set()
+    for _, _, _, display in matches:
+        kl = display.lower()
+        if kl not in seen:
+            seen.add(kl)
+            out.append(display)
+            if len(out) >= limit:
+                break
+    return out
 
 
 def is_english_context(context):
