@@ -79,13 +79,34 @@ with tempfile.TemporaryDirectory() as udir:
         en_dict.USER_DICT_FILE = Path(udir) / 'user_en_words.txt'
         en_dict._USER_STAMP = -1
         assert en_dict.lookup('mycustom') == []
-        promoted = en_dict.promote_from_text('今天测试 MyCustom9B 模型\n明天继续测 MyCustom9B 和 mytoolx\n再测一次 mytoolx\n只出现一次 OnlyOnce9B', min_hits=2)
+        promoted = en_dict.promote_from_text(
+            '今天测试 MyCustom9B 模型\n明天继续测 MyCustom9B 和 mytoolx\n再测一次 mytoolx\n'
+            '只出现一次 OnlyOnce9B\nthe there the there\nqwen qwen',
+            min_hits=2,
+        )
+        # Ordinary English words (the/there) must NOT be promoted; built-in proper nouns keep canonical casing (Qwen)
         assert 'MyCustom9B' in promoted and 'mytoolx' in promoted and 'OnlyOnce9B' not in promoted, promoted
+        assert 'the' not in promoted and 'there' not in promoted, promoted
+        assert 'Qwen' in promoted and 'qwen' not in promoted, promoted
         assert en_dict.lookup('mycust')[0] == 'MyCustom9B'
-        assert 'mytoolx' in en_dict.lookup_proper('myto')
-        out_u = rerank.rerank([], ['美团', '眉头'], code='myto', syllable=False, count=5, context='我用的', preedit='m y t o')
-        ws_u = [x[0] if isinstance(x, list) else x for x in out_u]
-        assert 'mytoolx' in ws_u[:2], ws_u
+        assert 'mytoolx' in en_dict.lookup_proper('myto', use_user=True)
+        assert en_dict.lookup_proper('myto', use_user=False) == []
+        # Chinese abbrev `the` keeps all 5 Chinese candidates intact
+        zh_the = ['通话额', '太好了', '天黑了', '听话的', '挺好的']
+        out_the = rerank.rerank([], zh_the, code='the', syllable=False, count=5, context='我觉得', preedit='t h e', learning_on=True)
+        assert [x[0] if isinstance(x, list) else x for x in out_the] == zh_the, out_the
+        # learning_on=True surfaces user-promoted term; learning_on=False does not
+        out_u_on = rerank.rerank([], ['美团', '眉头'], code='myto', syllable=False, count=5, context='我用的', preedit='m y t o', learning_on=True)
+        assert 'mytoolx' in [x[0] if isinstance(x, list) else x for x in out_u_on][:2], out_u_on
+        out_u_off = rerank.rerank([], ['美团', '眉头'], code='myto', syllable=False, count=5, context='我用的', preedit='m y t o', learning_on=False)
+        assert 'mytoolx' not in [x[0] if isinstance(x, list) else x for x in out_u_off], out_u_off
+        # Built-in Qwen keeps canonical casing even after lowercase qwen was typed twice
+        out_qw = rerank.rerank([], ['请问', '全文'], code='qwen', syllable=False, count=5, context='我用', preedit='q wen', learning_on=True)
+        assert [x[0] if isinstance(x, list) else x for x in out_qw][:2] == ['请问', 'Qwen'], out_qw
+        # Empty text clears user_en_words.txt and hot-reloads to empty
+        assert en_dict.promote_from_text('') == []
+        assert not en_dict.USER_DICT_FILE.exists()
+        assert en_dict.lookup_proper('myto', use_user=True) == []
     finally:
         en_dict.USER_DICT_FILE = orig_ufile
         en_dict._USER_STAMP = -1

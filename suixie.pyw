@@ -549,6 +549,7 @@ class Window(QWidget):
                     learning.en_dict.USER_DICT_FILE.unlink(missing_ok=True)
                     learning.associations.FILE.unlink(missing_ok=True)
                     learning.DATA.unlink(missing_ok=True)
+                    learning.LEGACY_DATA.unlink(missing_ok=True)
                     p_ime=str(ROOT/'suixie-ime'/'python')
                     if p_ime not in sys.path: sys.path.insert(0,p_ime)
                     from input_methods.suixie import rime_engine
