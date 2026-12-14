@@ -6,7 +6,8 @@ ROOT=Path(__file__).resolve().parent
 import sys
 sys.path.append(str(ROOT/'suixie-ime'/'python'))
 from input_methods.suixie import habits
-DATA=ROOT/'learning_samples.dpapi'
+DATA=ROOT/'learning_samples.txt'
+LEGACY_DATA=ROOT/'learning_samples.dpapi'
 MODEL=ROOT/'personal.gguf'
 
 def model_for(model_idx=0):
@@ -26,7 +27,14 @@ def clean(text):
     return list(dict.fromkeys(out))[-1000:]
 
 def read():
-    return private_store.read(DATA)
+    if DATA.exists():
+        try:
+            return DATA.read_text(encoding='utf-8-sig')
+        except OSError:
+            return ''
+    if DATA==ROOT/'learning_samples.txt' and LEGACY_DATA.exists():
+        return private_store.read(LEGACY_DATA)
+    return ''
 
 def capture(text):
     completions.learn_phrases(text)
@@ -39,7 +47,12 @@ def capture(text):
     return f'已收录 {len(new)} 条样本'
 
 def save(text):
-    private_store.write(DATA,''.join(s+'\n' for s in clean(text)))
+    content=''.join(s+'\n' for s in clean(text))
+    tmp=DATA.with_name(DATA.name+'.tmp')
+    tmp.write_text(content,encoding='utf8')
+    tmp.replace(DATA)
+    if DATA==ROOT/'learning_samples.txt' and LEGACY_DATA.exists():
+        LEGACY_DATA.unlink(missing_ok=True)
 
 def remember(ids):
     private_store.write(HISTORY,'\n'.join(sorted(ids)))
