@@ -546,6 +546,7 @@ class Window(QWidget):
                     learning.HISTORY.unlink(missing_ok=True)
                     learning.habits.FILE.unlink(missing_ok=True)
                     learning.habits.CODE_FILE.unlink(missing_ok=True)
+                    learning.en_dict.USER_DICT_FILE.unlink(missing_ok=True)
                     learning.associations.FILE.unlink(missing_ok=True)
                     learning.DATA.unlink(missing_ok=True)
                     p_ime=str(ROOT/'suixie-ime'/'python')

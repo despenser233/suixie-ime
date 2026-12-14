@@ -5,7 +5,7 @@ from candidate_filter import allowed
 ROOT=Path(__file__).resolve().parent
 import sys
 sys.path.append(str(ROOT/'suixie-ime'/'python'))
-from input_methods.suixie import habits
+from input_methods.suixie import habits, en_dict
 DATA=ROOT/'learning_samples.txt'
 LEGACY_DATA=ROOT/'learning_samples.dpapi'
 MODEL=ROOT/'personal.gguf'
@@ -51,8 +51,10 @@ def save(text):
     tmp=DATA.with_name(DATA.name+'.tmp')
     tmp.write_text(content,encoding='utf8')
     tmp.replace(DATA)
-    if DATA==ROOT/'learning_samples.txt' and LEGACY_DATA.exists():
-        LEGACY_DATA.unlink(missing_ok=True)
+    if DATA==ROOT/'learning_samples.txt':
+        if LEGACY_DATA.exists():
+            LEGACY_DATA.unlink(missing_ok=True)
+        en_dict.promote_from_text(content,min_hits=2)
 
 def remember(ids):
     private_store.write(HISTORY,'\n'.join(sorted(ids)))

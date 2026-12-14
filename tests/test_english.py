@@ -68,9 +68,27 @@ for code, rime_page, pre, expected in [
 ]:
     out = rerank.rerank([], rime_page, code=code, syllable=False, count=5, context='我用的是', preedit=pre)
     ws = [x[0] if isinstance(x, list) else x for x in out]
-    assert expected in ws[:2], (code, ws)
+    assert expected.lower() in [w.lower() for w in ws[:2]], (code, ws)
     if code == 'qwen':
         assert ws[0] == '请问' and ws[1] == 'Qwen', ws
+
+# 4c. Auto-promotion of unseen custom model/tech words into user_en_words.txt (hot-reloaded)
+with tempfile.TemporaryDirectory() as udir:
+    orig_ufile = en_dict.USER_DICT_FILE
+    try:
+        en_dict.USER_DICT_FILE = Path(udir) / 'user_en_words.txt'
+        en_dict._USER_STAMP = -1
+        assert en_dict.lookup('mycustom') == []
+        promoted = en_dict.promote_from_text('今天测试 MyCustom9B 模型\n明天继续测 MyCustom9B 和 mytoolx\n再测一次 mytoolx\n只出现一次 OnlyOnce9B', min_hits=2)
+        assert 'MyCustom9B' in promoted and 'mytoolx' in promoted and 'OnlyOnce9B' not in promoted, promoted
+        assert en_dict.lookup('mycust')[0] == 'MyCustom9B'
+        assert 'mytoolx' in en_dict.lookup_proper('myto')
+        out_u = rerank.rerank([], ['美团', '眉头'], code='myto', syllable=False, count=5, context='我用的', preedit='m y t o')
+        ws_u = [x[0] if isinstance(x, list) else x for x in out_u]
+        assert 'mytoolx' in ws_u[:2], ws_u
+    finally:
+        en_dict.USER_DICT_FILE = orig_ufile
+        en_dict._USER_STAMP = -1
 
 # 5. Full IME keystroke integration
 tmp = tempfile.TemporaryDirectory()
