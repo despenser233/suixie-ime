@@ -5,7 +5,7 @@ from keycodes import VK_CONTROL,VK_MENU,VK_CAPITAL,VK_SHIFT,VK_TAB,VK_BACK,VK_ES
 from .rime_engine import session
 
 from .bridge import Bridge
-from . import habits,rerank,en_dict
+from . import habits,rerank,en_dict,sentence_capture
 from .paths import resolve_root
 from collections import OrderedDict
 import queue,time,json,sys,threading
@@ -18,6 +18,7 @@ import learning,completions
 
 
 _worker=None
+UIA_READER=sentence_capture.read_focused_text
 CONTEXT_TIMEOUT=30
 MT_CACHE_MAX=256
 MT_BG_CANDIDATES=4
@@ -206,6 +207,7 @@ class SuixieTextService(TextService):
         self.refresh_key=None
         self.sentence=''
         self.sentence_time=0
+        self._evidence=sentence_capture.SentenceEvidence()
         self.memory=rerank.PersonalMemory()
         self._habits_present=habits.FILE.exists()
         self._code_prefs_present=habits.CODE_FILE.exists()
@@ -585,33 +587,43 @@ class SuixieTextService(TextService):
                 completions.learn_phrases(text=word,include_zh=True,known_zh=habits.vocabulary())
             threading.Thread(target=_run,daemon=True).start()
 
-    def flush_sentence(self):
-        text=self.sentence.strip()
+    def flush_sentence(self,use_uia=True,pending_commit=''):
+        uia_text=None
+        can_learn=bool(self.client is not None and self.options.get('learning',0) and self.options.get('sentences',0))
+        if can_learn and use_uia and self._evidence.has_evidence():
+            # Allow tests to inject custom UIA_READER; avoid reading unrelated desktop windows for bare object() mocks.
+            if UIA_READER is not sentence_capture.read_focused_text or type(self.client) is not object:
+                uia_text=UIA_READER()
+                if isinstance(uia_text,str) and pending_commit and not uia_text.rstrip().endswith(pending_commit):
+                    uia_text=uia_text.rstrip()+pending_commit
+        text=self._evidence.resolve(uia_text) if can_learn else None
+        self._evidence.reset()
         self.sentence=''
         self.sentence_time=0
-        if len(text)<5 or self.client is None: return
-        if not (self.options.get('learning',0) and self.options.get('sentences',0)): return
+        if not text: return
         try: learning.capture(text)
         except (OSError,ValueError): pass
 
     def append_sentence(self,text,end=False):
         if not text or self.client is None: return
         if not (self.options.get('learning',0) and self.options.get('sentences',0)):
+            self._evidence.reset()
             self.sentence=''
             self.sentence_time=0
             return
         now=time.monotonic()
-        if self.sentence and now-self.sentence_time>=20:
-            self.flush_sentence()
-        self.sentence+=text
+        if self._evidence.has_evidence() and self._evidence.last_time and now-self._evidence.last_time>=sentence_capture.IDLE_TIMEOUT:
+            self.flush_sentence(use_uia=False)
+        self._evidence.record_typed(text,now)
+        self.sentence=self._evidence.fallback_text
         self.sentence_time=now
-        if end or len(self.sentence)>=384:
-            self.flush_sentence()
+        if end or len(self._evidence.fallback_text)>=sentence_capture.MAX_CHARS:
+            self.flush_sentence(use_uia=end,pending_commit=text if end else '')
 
     def onKeyboardStatusChanged(self,opened):
         self.keyboardOpen=opened
         if not opened:
-            self.flush_sentence()
+            self.flush_sentence(use_uia=False)
             self.clear()
 
     def onDeactivate(self):
@@ -619,7 +631,7 @@ class SuixieTextService(TextService):
         self._invalidate_restore()
         self.quote_state.clear()
         self.after_number=False
-        self.flush_sentence()
+        self.flush_sentence(use_uia=False)
         self._habits.close()
         self._code_prefs.close()
         self.clear()
@@ -676,9 +688,9 @@ class SuixieTextService(TextService):
                 else:
                     self.context=''
             elif k==VK_BACK and not modified:
-                if self.sentence:
-                    self.sentence=self.sentence[:-1]
-                    self.sentence_time=time.monotonic()
+                self._evidence.record_backspace()
+                self.sentence=self._evidence.fallback_text
+                self.sentence_time=self._evidence.last_time
                 if self.context:
                     self.context=self.context[:-1]
                     self.last_commit=time.monotonic()
@@ -692,8 +704,7 @@ class SuixieTextService(TextService):
                     self.context=(prefix+letter)[-self.options.get('context',128):]
                     self.last_commit=now
             elif k not in (VK_SHIFT,0xa0,0xa1,VK_CAPITAL):
-                self.sentence=''
-                self.sentence_time=0
+                self._evidence.mark_dirty()
                 self.context=''
             self.after_number=False
             self.pending=self.refresh_key=None
