@@ -21,7 +21,7 @@
 
 1. 打开 https://github.com/despenser233/suixie-ime → 点击绿色 **`Code`** → **`Download ZIP`** → 解压到任意文件夹；
 2. 双击目录中的 **`install.bat`**，在弹出的管理员权限提示中点「是」；
-3. 脚本会自动安装 Python（如缺失）、下载运行时/词库/Qwen3.5-2B 模型、安装并同步 PIME 输入法，完成后自动打开设置中心，按 `Win + 空格` 即可切换使用。
+3. 脚本会自动安装 Python（如缺失）、下载运行时/词库/`Qwen3.5-0.8B-Base` 4-bit 量化模型（约 529 MB）、安装并同步 PIME 输入法，完成后自动打开设置中心，按 `Win + 空格` 即可切换使用。
 
 ### 方式二：PowerShell 命令行安装
 
@@ -36,6 +36,7 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1 -HfMirror
 - **同时安装本地 LoRA 微调依赖（CUDA PyTorch）**：`.\setup.ps1 -WithTrain`
 - **已有目录仅同步插件到 PIME（并更新安装路径登记）**：`.\setup.ps1 -SyncOnly`
 - **预演检查（不下载不改文件）**：`.\setup.ps1 -DryRun`
+- **改用 2B 模型**：`.\setup.ps1 -HfMirror -Model 2b`（默认下载 `0.8b` 约 529 MB，`2b` 约 1.27 GB）
 - **跳过模型下载 / 自定义模型地址**：`.\setup.ps1 -SkipModel` 或 `.\setup.ps1 -ModelUrl <URL>`
 
 > 安装目录会自动登记到 `%LOCALAPPDATA%\SuixieIME\root.txt`（`suixie.pyw` 启动时也会自动刷新），不再硬编码盘符或路径；也可通过环境变量 `SUIXIE_ROOT` 显式指定。

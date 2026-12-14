@@ -38,6 +38,8 @@ param(
     [switch]$HfMirror,
     [switch]$Launch,
     [switch]$DryRun,
+    [ValidateSet("0.8b", "2b")]
+    [string]$Model = "0.8b",
     [string]$PythonExe = "",
     [string]$ModelUrl = ""
 )
@@ -57,8 +59,18 @@ $LlamaDllSha = "487bdf111f932819f892907f4b66c0dac21a4bb8380374ed1f42b931cecd10c2
 $PimeInstallerUrl = "https://github.com/EasyIME/PIME/releases/download/v2.0.0-beta6/PIME-2.0.0-beta6-setup.exe"
 $RimeIceBase = "https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts"
 $HfHost = if ($HfMirror) { "https://hf-mirror.com" } else { "https://huggingface.co" }
-if (-not $ModelUrl) {
-    $ModelUrl = "$HfHost/aashish1904/Qwen3.5-2B-Base-GGUF/resolve/main/Qwen3.5-2B-Base.Q4_K_M.gguf"
+if ($Model -eq "2b") {
+    $ModelFileName = "Qwen3.5-2B-Base-Q4_K_M.gguf"
+    $ModelIndex = 2
+    if (-not $ModelUrl) {
+        $ModelUrl = "$HfHost/aashish1904/Qwen3.5-2B-Base-GGUF/resolve/main/Qwen3.5-2B-Base.Q4_K_M.gguf"
+    }
+} else {
+    $ModelFileName = "Qwen3.5-0.8B-Base-Q4_K_M.gguf"
+    $ModelIndex = 1
+    if (-not $ModelUrl) {
+        $ModelUrl = "$HfHost/mradermacher/Qwen3.5-0.8B-Base-GGUF/resolve/main/Qwen3.5-0.8B-Base.Q4_K_M.gguf"
+    }
 }
 
 function Write-Step([string]$Msg) {
@@ -255,20 +267,20 @@ if (-not $SyncOnly) {
         Write-Host "Rime dictionary already built: $DictTarget"
     }
 
-    # 7. Download default Qwen3.5-2B-Base Q4_K_M GGUF model
-    Write-Step "7. Checking Qwen3.5 GGUF model"
-    $Model2B = Join-Path $Root "Qwen3.5-2B-Base-Q4_K_M.gguf"
+    # 7. Download default Qwen3.5 GGUF model (default: 0.8B Base Q4_K_M, ~529 MB)
+    Write-Step "7. Checking Qwen3.5 GGUF model ($ModelFileName)"
+    $ModelPath = Join-Path $Root $ModelFileName
     $HasAnyModel = (Get-ChildItem -Path $Root -Filter "Qwen3.5-*.gguf" -ErrorAction SilentlyContinue | Measure-Object).Count -gt 0
     if ($SkipModel) {
         Write-Host "Skipped model download (-SkipModel)."
     } elseif ($HasAnyModel) {
         Write-Host "Found existing Qwen3.5 GGUF model(s) in $Root."
     } else {
-        Invoke-Download $ModelUrl $Model2B
+        Invoke-Download $ModelUrl $ModelPath
         $SettingsFile = Join-Path $Root "settings.json"
         if (-not $DryRun -and -not (Test-Path $SettingsFile)) {
-            '{"model":2}' | Set-Content -LiteralPath $SettingsFile -Encoding UTF8
-            Write-Host "Created default settings.json (model=2: 2B Q4_K_M)."
+            "{`"model`":$ModelIndex}" | Set-Content -LiteralPath $SettingsFile -Encoding UTF8
+            Write-Host "Created default settings.json (model=${ModelIndex}: $ModelFileName)."
         }
     }
 }
