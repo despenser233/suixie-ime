@@ -457,8 +457,12 @@ def rerank(items, rime_page, code='', syllable=False, count=5, context='',
         syllable or (rime_page and len(rime_page[0]) == 1 and norm_code in _char_pinyins().get(rime_page[0], ()))
     )
     dict_words = []
-    if norm_code.isascii() and norm_code.isalpha() and len(norm_code) >= 2 and (not rime_page or eng_ctx or unsegmented):
-        dict_words = en_dict.lookup(norm_code, limit=count, match_case=False)
+    proper_words = []
+    if norm_code.isascii() and norm_code.isalpha() and len(norm_code) >= 2:
+        if not rime_page or eng_ctx or unsegmented:
+            dict_words = en_dict.lookup(norm_code, limit=count, match_case=False)
+        if len(norm_code) >= 3 and not is_syllable:
+            proper_words = en_dict.lookup_proper(norm_code, limit=2)
     eng_boost = eng_ctx or (unsegmented and bool(dict_words))
     recalled = memory.recall(code, min_hits=2, limit=3) if (learning_on and memory is not None and code) else []
     pinned = rime_page[:1] if (not eng_boost and is_syllable and rime_page and len(rime_page[0]) == 1) else []
@@ -475,7 +479,7 @@ def rerank(items, rime_page, code='', syllable=False, count=5, context='',
         recalled or (learning_on and memory is not None and any(memory.score(code, w, context, now)[0] > 0.0 for w in rime_page))
     )
     if not filtered_ai:
-        if not has_mem_hit and not dict_words:
+        if not has_mem_hit and not dict_words and not proper_words:
             return list(rime_page)[:count] if rime_page else []
 
     english = bool(filtered_ai) and all(it[0].lstrip().isascii() for it in filtered_ai)
@@ -492,8 +496,8 @@ def rerank(items, rime_page, code='', syllable=False, count=5, context='',
         ]
         ai_conf = _ai_confidence(matched_probs)
         if ai_conf < LOW_CONFIDENCE_THRESHOLD:
-            # Low-confidence AI falls back to Rime (still honoring personal memory or English context).
-            if not has_mem_hit and not (eng_boost and dict_words):
+            # Low-confidence AI falls back to Rime (still honoring personal memory, English context, or proper nouns).
+            if not has_mem_hit and not (eng_boost and dict_words) and not proper_words:
                 return list(rime_page)[:count]
             filtered_ai = []
 
@@ -628,4 +632,13 @@ def rerank(items, rime_page, code='', syllable=False, count=5, context='',
             out = [x for x in out if (x[0].lstrip() if isinstance(x, list) else x.lstrip()) != r0]
             out.insert(min(4, len(out)), r0_entry)
             out = out[:count]
+    if proper_words and count >= 2:
+        existing_lower = {(x[0] if isinstance(x, list) else x).lstrip().lower() for x in out}
+        insert_pos = 0 if (not rime_page or eng_boost) else 1
+        for pw in proper_words:
+            if pw.lower() not in existing_lower:
+                existing_lower.add(pw.lower())
+                out.insert(min(insert_pos, len(out)), pw)
+                insert_pos += 1
+        out = out[:count]
     return out

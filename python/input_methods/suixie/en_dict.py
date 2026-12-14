@@ -83,6 +83,23 @@ def lookup(prefix, limit=8, match_case=True):
     return out
 
 
+def lookup_proper(prefix, limit=3):
+    """Return canonical proper nouns/acronyms (entries containing uppercase letters) matching `prefix`."""
+    if not prefix or len(prefix) < 3 or not prefix.isascii() or not prefix.isalpha():
+        return []
+    entries, keys = _load()
+    low = prefix.lower()
+    lo = bisect_left(keys, low)
+    hi = bisect_left(keys, low + '{')
+    if lo >= hi:
+        return []
+    matches = [e for e in entries[lo:hi] if any(c.isupper() for c in e[2])]
+    if not matches:
+        return []
+    matches.sort(key=lambda x: (0 if x[0] == low else 1, x[1]))
+    return [m[2] for m in matches[:limit]]
+
+
 def is_english_context(context):
     """Return True when the trailing text before cursor is genuine English prose
     (not an isolated English technical term embedded in a Chinese sentence).
