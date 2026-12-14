@@ -36,9 +36,12 @@ for i,word in enumerate('一二三四五'):
 for k,ch,shift,out in [(188,',',0,'，'),(190,'.',0,'。'),(49,'!',1,'！'),(191,'?',1,'？'),(186,':',1,'：'),(186,';',0,'；'),(222,'"',1,'“'),(222,'"',1,'”'),(54,'6',0,'6'),(97,'1',0,'1')]:
  s.display(['甲','乙'])
  assert press(k,ch,shift)==out,(k,ch)
- assert not s.words and not s.pending and s.refresh_key is None
+ if out in '，、：；':
+  assert len(s.words)==5 and not s.pending and s.refresh_key is None
+ else:
+  assert not s.words and not s.pending and s.refresh_key is None
 spell()
-assert press(188,',')=='我觉得，' and not s.words
+assert press(188,',')=='我觉得，' and len(s.words)==5
 spell()
 assert press(32,up=False)=='我觉得'
 assert press(190,'.')=='。' and not s.words and not s.pending

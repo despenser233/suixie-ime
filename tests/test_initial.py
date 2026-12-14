@@ -54,7 +54,7 @@ initial()
 press(40)
 assert press(188,',')=='我要，'
 press(87)
-assert not s.initial_menu
+assert s.initial_menu
 s.clear()
 def mixed():
  press(68)
