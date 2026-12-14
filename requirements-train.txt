@@ -1,0 +1,7 @@
+# Optional local LoRA fine-tuning dependencies (NVIDIA CUDA GPU recommended)
+# Install PyTorch with CUDA first, e.g.:
+#   pip install torch --index-url https://download.pytorch.org/whl/cu118
+transformers>=5.0
+safetensors>=0.4
+accelerate>=1.0
+gguf>=0.10

@@ -2,6 +2,12 @@ import sys, json, os, ctypes, ctypes.wintypes
 from pathlib import Path
 import learning, preferences, completions
 ROOT = Path(__file__).resolve().parent
+try:
+    _ptr = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local') / 'SuixieIME' / 'root.txt'
+    _ptr.parent.mkdir(parents=True, exist_ok=True)
+    _ptr.write_text(str(ROOT), encoding='utf8')
+except OSError:
+    pass
 sys.path.insert(0,str(ROOT/'ui-runtime'))
 # Anaconda also ships icuuc.dll, with versioned exports incompatible with Qt.
 icu = ctypes.WinDLL(str(Path(os.environ['SystemRoot'])/'System32'/'icuuc.dll'))

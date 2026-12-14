@@ -15,6 +15,30 @@
   - 上游基点：`EasyIME/PIME` `master` (`cb496f0c7ba3d953000d012e3f9f0240cbdf1fcf`)
   - 本地自研分支：`suixie-local`（基线提交 `c07d51c`，仅跟踪 `SUIXIE.md` 与 `python/input_methods/suixie/` 核心源码及 YAML 方案，不向 PIME 上游推送）
 
+## 新电脑一键部署（Windows）
+
+在**管理员 PowerShell** 中克隆仓库并运行一键脚本即可自动完成环境搭建、模型/词库/运行时下载与 PIME 插件同步：
+
+```powershell
+git clone https://github.com/despenser233/suixie-ime.git
+cd suixie-ime
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
+```
+
+常用参数：
+- **国内镜像下载模型**：`.\setup.ps1 -HfMirror`
+- **同时安装本地 LoRA 微调依赖（CUDA PyTorch）**：`.\setup.ps1 -WithTrain`
+- **已有目录仅同步插件到 PIME（并更新安装路径登记）**：`.\setup.ps1 -SyncOnly`
+- **预演检查（不下载不改文件）**：`.\setup.ps1 -DryRun`
+- **跳过模型下载 / 自定义模型地址**：`.\setup.ps1 -SkipModel` 或 `.\setup.ps1 -ModelUrl <URL>`
+
+> 安装目录会自动登记到 `%LOCALAPPDATA%\SuixieIME\root.txt`（`suixie.pyw` 启动时也会自动刷新），不再硬编码盘符或路径；也可通过环境变量 `SUIXIE_ROOT` 显式指定。
+
+## 依赖清单
+
+- [requirements.txt](requirements.txt)：核心运行依赖（`numpy`、`Pillow`、`PySide6-Essentials`、`comtypes`）
+- [requirements-train.txt](requirements-train.txt)：可选本地 LoRA 训练依赖（`transformers`、`safetensors`、`accelerate`、`gguf`，另需 CUDA 版 `torch`）
+
 ## 未纳入 Git 的本地资产与恢复方式
 
 为防止仓库膨胀和隐私泄露，以下资产均由 `.gitignore` 排除：
@@ -27,11 +51,19 @@
 
 ## 同步到系统 PIME 输入法（管理员 PowerShell）
 
+推荐直接使用：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup.ps1 -SyncOnly
+```
+
+或手动复制：
+
 ```powershell
 $src = "E:\AI\local\suixie-ime\python\input_methods\suixie"
 $dst = "C:\Program Files (x86)\PIME\python\input_methods\suixie"
 
-Copy-Item "$src\ime.py","$src\rerank.py","$src\habits.py","$src\rime_engine.py","$src\bridge.py","$src\private_store.py" $dst -Force
+Copy-Item "$src\ime.py","$src\rerank.py","$src\habits.py","$src\rime_engine.py","$src\bridge.py","$src\private_store.py","$src\paths.py" $dst -Force
 Copy-Item "$src\rime_core\data\pinyin_simp.dict.yaml","$src\rime_core\data\pinyin_simp.schema.yaml","$src\rime_core\data\suixie_full.schema.yaml" "$dst\rime_core\data\" -Force
 Get-Process python -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "*PIME*" } | Stop-Process -Force
 ```

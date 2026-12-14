@@ -1,0 +1,5 @@
+# Core runtime dependencies for Suixie Pinyin IME (Windows x64 Python 3.10+)
+numpy>=2.0
+Pillow>=10.0
+PySide6-Essentials>=6.8
+comtypes>=1.4

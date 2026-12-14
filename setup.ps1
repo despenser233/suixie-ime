@@ -1,0 +1,299 @@
+<#
+.SYNOPSIS
+    One-click deployment and sync script for Suixie Pinyin IME on Windows.
+
+.DESCRIPTION
+    Sets up a new Windows machine from a fresh clone of https://github.com/despenser233/suixie-ime.git:
+      1. Registers the install directory in %LOCALAPPDATA%\SuixieIME\root.txt (no hardcoded paths)
+      2. Restores suixie-plugin source files into suixie-ime\ if missing
+      3. Creates qwen35-env virtualenv and installs requirements.txt (plus optional LoRA training deps)
+      4. Installs pinyin2hanzi==0.1.1 into suixie-ime\python\input_methods\suixie\vendor
+      5. Downloads llama.cpp b13171 Vulkan x64 binaries and verifies llama.dll SHA-256
+      6. Downloads iDvel/rime-ice dictionaries and builds pinyin_simp.dict.yaml
+      7. Downloads Qwen3.5-2B-Base-Q4_K_M.gguf (unless -SkipModel or already present)
+      8. Installs/syncs the Suixie plugin into C:\Program Files (x86)\PIME and restarts PIME
+
+.EXAMPLE
+    .\setup.ps1
+    Full setup on a new PC (run in Administrator PowerShell to sync into Program Files).
+
+.EXAMPLE
+    .\setup.ps1 -HfMirror
+    Use hf-mirror.com for Hugging Face downloads.
+
+.EXAMPLE
+    .\setup.ps1 -SyncOnly
+    Only update root.txt and sync plugin source files to PIME (Administrator PowerShell).
+
+.EXAMPLE
+    .\setup.ps1 -DryRun
+    Inspect what setup.ps1 would do without downloading or modifying files.
+#>
+[CmdletBinding()]
+param(
+    [switch]$SyncOnly,
+    [switch]$WithTrain,
+    [switch]$SkipModel,
+    [switch]$SkipPime,
+    [switch]$HfMirror,
+    [switch]$DryRun,
+    [string]$PythonExe = "python",
+    [string]$ModelUrl = ""
+)
+
+$ErrorActionPreference = "Stop"
+$Root = $PSScriptRoot
+$VenvDir = Join-Path $Root "qwen35-env"
+$VenvPy = Join-Path $VenvDir "Scripts\python.exe"
+$PluginSrc = Join-Path $Root "suixie-ime\python\input_methods\suixie"
+$PimeDir = "${env:ProgramFiles(x86)}\PIME"
+$PimePluginDst = Join-Path $PimeDir "python\input_methods\suixie"
+$ConfigDir = Join-Path $env:LOCALAPPDATA "SuixieIME"
+$RootPointer = Join-Path $ConfigDir "root.txt"
+
+$LlamaUrl = "https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-win-vulkan-x64.zip"
+$LlamaDllSha = "487bdf111f932819f892907f4b66c0dac21a4bb8380374ed1f42b931cecd10c2"
+$PimeInstallerUrl = "https://github.com/EasyIME/PIME/releases/download/v2.0.0-beta6/PIME-2.0.0-beta6-setup.exe"
+$RimeIceBase = "https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts"
+$HfHost = if ($HfMirror) { "https://hf-mirror.com" } else { "https://huggingface.co" }
+if (-not $ModelUrl) {
+    $ModelUrl = "$HfHost/aashish1904/Qwen3.5-2B-Base-GGUF/resolve/main/Qwen3.5-2B-Base.Q4_K_M.gguf"
+}
+
+function Write-Step([string]$Msg) {
+    Write-Host "`n==> $Msg" -ForegroundColor Cyan
+}
+
+function Test-IsAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $p = New-Object Security.Principal.WindowsPrincipal($id)
+    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Invoke-Download([string]$Url, [string]$OutFile) {
+    if ($DryRun) {
+        Write-Host "[DryRun] Download $Url -> $OutFile"
+        return
+    }
+    $dir = Split-Path -Parent $OutFile
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    Write-Host "Downloading $Url ..."
+    if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+        & curl.exe -L --fail --retry 3 -o $OutFile $Url
+        if ($LASTEXITCODE -ne 0) { throw "Download failed: $Url" }
+    } else {
+        Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing
+    }
+}
+
+# 1. Register install root pointer
+Write-Step "1. Registering project root in $RootPointer"
+if ($DryRun) {
+    Write-Host "[DryRun] Write '$Root' -> $RootPointer"
+} else {
+    New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null
+    Set-Content -LiteralPath $RootPointer -Value $Root -Encoding UTF8 -NoNewline
+    Write-Host "Registered root: $Root"
+}
+
+if (-not $SyncOnly) {
+    # 2. Ensure suixie-plugin source files exist
+    Write-Step "2. Checking Suixie PIME plugin sources"
+    if (-not (Test-Path (Join-Path $PluginSrc "ime.py"))) {
+        if ($DryRun) {
+            Write-Host "[DryRun] Fetch origin/suixie-plugin and extract into suixie-ime\"
+        } else {
+            Push-Location $Root
+            try {
+                git fetch origin suixie-plugin
+                if ($LASTEXITCODE -ne 0) { throw "git fetch origin suixie-plugin failed" }
+                $subDir = Join-Path $Root "suixie-ime"
+                New-Item -ItemType Directory -Path $subDir -Force | Out-Null
+                $archiveZip = Join-Path $env:TEMP "suixie-plugin.zip"
+                git archive --format=zip -o $archiveZip origin/suixie-plugin
+                if ($LASTEXITCODE -ne 0) { throw "git archive origin/suixie-plugin failed" }
+                Expand-Archive -LiteralPath $archiveZip -DestinationPath $subDir -Force
+                Remove-Item $archiveZip -Force -ErrorAction SilentlyContinue
+                Write-Host "Extracted suixie-plugin into $subDir"
+            } finally {
+                Pop-Location
+            }
+        }
+    } else {
+        Write-Host "Plugin sources already present at $PluginSrc"
+    }
+
+    # 3. Create Python venv and install requirements
+    Write-Step "3. Setting up Python virtual environment ($VenvDir)"
+    if (-not (Test-Path $VenvPy)) {
+        if ($DryRun) {
+            Write-Host "[DryRun] $PythonExe -m venv $VenvDir"
+        } else {
+            & $PythonExe -m venv $VenvDir
+            if ($LASTEXITCODE -ne 0) { throw "Failed to create venv with $PythonExe" }
+        }
+    } else {
+        Write-Host "Virtualenv already exists: $VenvPy"
+    }
+    if ($DryRun) {
+        Write-Host "[DryRun] pip install -r requirements.txt"
+        if ($WithTrain) { Write-Host "[DryRun] pip install torch (cu118) + requirements-train.txt" }
+    } else {
+        & $VenvPy -m pip install --upgrade pip
+        & $VenvPy -m pip install -r (Join-Path $Root "requirements.txt")
+        if ($LASTEXITCODE -ne 0) { throw "pip install requirements.txt failed" }
+        if ($WithTrain) {
+            Write-Host "Installing optional LoRA training dependencies (CUDA PyTorch + transformers + gguf)..."
+            & $VenvPy -m pip install torch --index-url https://download.pytorch.org/whl/cu118
+            & $VenvPy -m pip install -r (Join-Path $Root "requirements-train.txt")
+            if ($LASTEXITCODE -ne 0) { throw "pip install requirements-train.txt failed" }
+        }
+    }
+
+    # 4. Install pinyin2hanzi vendor package for PIME plugin
+    Write-Step "4. Checking Pinyin2Hanzi vendor dependency"
+    $VendorDir = Join-Path $PluginSrc "vendor"
+    if (-not (Test-Path (Join-Path $VendorDir "Pinyin2Hanzi\data\dag_phrase.json"))) {
+        if ($DryRun) {
+            Write-Host "[DryRun] pip install pinyin2hanzi==0.1.1 --target $VendorDir"
+        } else {
+            New-Item -ItemType Directory -Path $VendorDir -Force | Out-Null
+            & $VenvPy -m pip install "pinyin2hanzi==0.1.1" --target $VendorDir --no-deps
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install pinyin2hanzi==0.1.1" }
+        }
+    } else {
+        Write-Host "Pinyin2Hanzi already present."
+    }
+
+    # 5. Download llama.cpp b13171 Vulkan x64
+    Write-Step "5. Checking llama.cpp b13171 Vulkan x64 runtime"
+    $VulkanDir = Join-Path $Root "vulkan"
+    $LlamaDll = Join-Path $VulkanDir "llama.dll"
+    $NeedLlama = $true
+    if (Test-Path $LlamaDll) {
+        $hash = (Get-FileHash -LiteralPath $LlamaDll -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($hash -eq $LlamaDllSha) {
+            Write-Host "vulkan\llama.dll verified (b13171 Vulkan x64)."
+            $NeedLlama = $false
+        } else {
+            Write-Warning "Existing vulkan\llama.dll SHA-256 mismatch ($hash); re-downloading b13171."
+        }
+    }
+    if ($NeedLlama) {
+        $zipPath = Join-Path $env:TEMP "llama-b13171-bin-win-vulkan-x64.zip"
+        Invoke-Download $LlamaUrl $zipPath
+        if (-not $DryRun) {
+            New-Item -ItemType Directory -Path $VulkanDir -Force | Out-Null
+            Expand-Archive -LiteralPath $zipPath -DestinationPath $VulkanDir -Force
+            Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+            $hash = (Get-FileHash -LiteralPath $LlamaDll -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($hash -ne $LlamaDllSha) {
+                throw "Downloaded llama.dll SHA-256 mismatch: $hash (expected $LlamaDllSha)"
+            }
+            Write-Host "Extracted and verified llama.cpp b13171 in $VulkanDir"
+        }
+    }
+
+    # 6. Download iDvel/rime-ice dictionaries and build pinyin_simp.dict.yaml
+    Write-Step "6. Checking Rime dictionary (iDvel/rime-ice)"
+    $DictTarget = Join-Path $PluginSrc "rime_core\data\pinyin_simp.dict.yaml"
+    $RimeIceDir = Join-Path $Root "ime-setup\rime-ice"
+    if (-not (Test-Path $DictTarget)) {
+        foreach ($name in @("8105.dict.yaml", "base.dict.yaml", "ext.dict.yaml")) {
+            $dst = Join-Path $RimeIceDir $name
+            if (-not (Test-Path $dst)) {
+                Invoke-Download "$RimeIceBase/$name" $dst
+            }
+        }
+        if ($DryRun) {
+            Write-Host "[DryRun] $VenvPy ime-setup\build_rime_ice_dict.py"
+        } else {
+            & $VenvPy (Join-Path $Root "ime-setup\build_rime_ice_dict.py")
+            if ($LASTEXITCODE -ne 0) { throw "build_rime_ice_dict.py failed" }
+        }
+    } else {
+        Write-Host "Rime dictionary already built: $DictTarget"
+    }
+
+    # 7. Download default Qwen3.5-2B-Base Q4_K_M GGUF model
+    Write-Step "7. Checking Qwen3.5 GGUF model"
+    $Model2B = Join-Path $Root "Qwen3.5-2B-Base-Q4_K_M.gguf"
+    $HasAnyModel = (Get-ChildItem -Path $Root -Filter "Qwen3.5-*.gguf" -ErrorAction SilentlyContinue | Measure-Object).Count -gt 0
+    if ($SkipModel) {
+        Write-Host "Skipped model download (-SkipModel)."
+    } elseif ($HasAnyModel) {
+        Write-Host "Found existing Qwen3.5 GGUF model(s) in $Root."
+    } else {
+        Invoke-Download $ModelUrl $Model2B
+        $SettingsFile = Join-Path $Root "settings.json"
+        if (-not $DryRun -and -not (Test-Path $SettingsFile)) {
+            '{"model":2}' | Set-Content -LiteralPath $SettingsFile -Encoding UTF8
+            Write-Host "Created default settings.json (model=2: 2B Q4_K_M)."
+        }
+    }
+}
+
+# 8. Install / sync PIME plugin
+if (-not $SkipPime) {
+    Write-Step "8. Syncing Suixie plugin to PIME ($PimePluginDst)"
+    if (-not (Test-Path $PimeDir)) {
+        Write-Warning "PIME is not installed at $PimeDir."
+        $installer = Join-Path $Root "ime-setup\PIME-2.0.0-beta6-setup.exe"
+        if (-not (Test-Path $installer)) {
+            Invoke-Download $PimeInstallerUrl $installer
+        }
+        if ($DryRun) {
+            Write-Host "[DryRun] Launch $installer (please install PIME with Rime enabled, then re-run .\setup.ps1 -SyncOnly)"
+        } else {
+            Write-Host "Launching PIME installer. Please complete installation (keep Rime checked), then press Enter to continue..."
+            Start-Process -FilePath $installer -Wait
+        }
+    }
+
+    # Copy rime.dll & essay.txt from PIME's bundled rime plugin if missing locally
+    $LocalRimeDll = Join-Path $PluginSrc "rime_core\rime.dll"
+    $LocalEssay = Join-Path $PluginSrc "rime_core\data\essay.txt"
+    $PimeRimeDir = Join-Path $PimeDir "python\input_methods\rime"
+    if (-not (Test-Path $LocalRimeDll) -and (Test-Path (Join-Path $PimeRimeDir "rime.dll"))) {
+        if ($DryRun) { Write-Host "[DryRun] Copy rime.dll from PIME" }
+        else { Copy-Item (Join-Path $PimeRimeDir "rime.dll") $LocalRimeDll -Force }
+    }
+    if (-not (Test-Path $LocalEssay) -and (Test-Path (Join-Path $PimeRimeDir "data\essay.txt"))) {
+        if ($DryRun) { Write-Host "[DryRun] Copy essay.txt from PIME" }
+        else { Copy-Item (Join-Path $PimeRimeDir "data\essay.txt") $LocalEssay -Force }
+    }
+
+    if ($DryRun) {
+        Write-Host "[DryRun] Sync $PluginSrc -> $PimePluginDst and restart PIME python.exe"
+    } elseif (-not (Test-IsAdmin)) {
+        Write-Warning "Administrator privileges are required to write to '$PimePluginDst'."
+        Write-Host "Re-run in an elevated PowerShell:" -ForegroundColor Yellow
+        Write-Host "  powershell -ExecutionPolicy Bypass -File `"$Root\setup.ps1`" -SyncOnly" -ForegroundColor Yellow
+    } else {
+        New-Item -ItemType Directory -Path $PimePluginDst -Force | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $PimePluginDst "rime_core\data") -Force | Out-Null
+        $pyFiles = @("__init__.py","bridge.py","habits.py","ime.json","ime.py","icon.ico","paths.py","pinyin.py","private_store.py","rerank.py","rime_engine.py")
+        foreach ($f in $pyFiles) {
+            $srcFile = Join-Path $PluginSrc $f
+            if (Test-Path $srcFile) { Copy-Item $srcFile $PimePluginDst -Force }
+        }
+        Copy-Item (Join-Path $PluginSrc "rime_core\__init__.py") (Join-Path $PimePluginDst "rime_core\") -Force
+        if (Test-Path $LocalRimeDll) {
+            Copy-Item $LocalRimeDll (Join-Path $PimePluginDst "rime_core\") -Force
+        }
+        foreach ($d in @("default.yaml","essay.txt","pinyin_simp.dict.yaml","pinyin_simp.schema.yaml","suixie_full.schema.yaml","symbols.yaml")) {
+            $srcData = Join-Path $PluginSrc "rime_core\data\$d"
+            if (Test-Path $srcData) { Copy-Item $srcData (Join-Path $PimePluginDst "rime_core\data\") -Force }
+        }
+        $vendorSrc = Join-Path $PluginSrc "vendor"
+        if (Test-Path $vendorSrc) {
+            Copy-Item $vendorSrc $PimePluginDst -Recurse -Force
+        }
+        Get-Process python -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "*PIME*" } | Stop-Process -Force
+        Write-Host "Synced Suixie plugin to $PimePluginDst and restarted PIME." -ForegroundColor Green
+    }
+}
+
+Write-Step "Done!"
+Write-Host "Launch settings center: $Root\desktop-predict.bat"
+Write-Host "Press Win + Space to switch to Suixie Pinyin."
