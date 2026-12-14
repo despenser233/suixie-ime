@@ -458,11 +458,12 @@ def rerank(items, rime_page, code='', syllable=False, count=5, context='',
     )
     dict_words = []
     proper_words = []
+    use_user = bool(learning_on)
     if norm_code.isascii() and norm_code.isalpha() and len(norm_code) >= 2:
         if not rime_page or eng_ctx or unsegmented:
-            dict_words = en_dict.lookup(norm_code, limit=count, match_case=False)
+            dict_words = en_dict.lookup(norm_code, limit=count, match_case=False, use_user=use_user)
         if len(norm_code) >= 3 and not is_syllable:
-            proper_words = en_dict.lookup_proper(norm_code, limit=2)
+            proper_words = en_dict.lookup_proper(norm_code, limit=1, use_user=use_user)
     eng_boost = eng_ctx or (unsegmented and bool(dict_words))
     recalled = memory.recall(code, min_hits=2, limit=3) if (learning_on and memory is not None and code) else []
     pinned = rime_page[:1] if (not eng_boost and is_syllable and rime_page and len(rime_page[0]) == 1) else []

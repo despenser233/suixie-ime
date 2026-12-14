@@ -10,6 +10,8 @@ _DICT_FILE = Path(__file__).parent / 'en_words.txt'
 USER_DICT_FILE = resolve_root() / 'user_en_words.txt'
 _ENTRIES = None
 _LOWER_KEYS = None
+_STATIC_COMMON_LOWER = None
+_STATIC_PROPER_MAP = None
 _USER_STAMP = -1
 _USER_ENTRIES = []
 _USER_KEYS = []
@@ -19,19 +21,28 @@ _SENSITIVE_EN = re.compile(r'password|secret|token|apikey|api_key|passcode|cooki
 
 
 def _load():
-    global _ENTRIES, _LOWER_KEYS
+    global _ENTRIES, _LOWER_KEYS, _STATIC_COMMON_LOWER, _STATIC_PROPER_MAP
     if _ENTRIES is not None:
         return _ENTRIES, _LOWER_KEYS
     entries = []
+    common_lower = set()
+    proper_map = {}
     if _DICT_FILE.exists():
         with _DICT_FILE.open(encoding='utf8') as f:
             for rank, line in enumerate(f):
                 w = line.strip()
                 if w:
-                    entries.append((w.lower(), rank, w))
+                    low = w.lower()
+                    entries.append((low, rank, w))
+                    if any(c.isupper() for c in w):
+                        proper_map.setdefault(low, w)
+                    else:
+                        common_lower.add(low)
     entries.sort(key=lambda x: (x[0], x[1]))
     _ENTRIES = entries
     _LOWER_KEYS = [e[0] for e in entries]
+    _STATIC_COMMON_LOWER = common_lower
+    _STATIC_PROPER_MAP = proper_map
     return _ENTRIES, _LOWER_KEYS
 
 
@@ -64,9 +75,18 @@ def _load_user():
 
 
 def promote_from_text(text, min_hits=2, max_words=2000):
-    """Extract high-frequency English/model terms (>= min_hits) and write to user_en_words.txt."""
-    if not text:
+    """Extract high-frequency new/proper English/model terms (>= min_hits) and write to user_en_words.txt."""
+    global _USER_STAMP, _USER_ENTRIES, _USER_KEYS
+    if not text or not text.strip():
+        try:
+            USER_DICT_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
+        _USER_STAMP = -1
+        _USER_ENTRIES = []
+        _USER_KEYS = []
         return []
+    _load()
     total_counts = Counter()
     case_counts = {}
     for raw in _TERM_RE.findall(text):
@@ -75,11 +95,14 @@ def promote_from_text(text, min_hits=2, max_words=2000):
             continue
         if _SENSITIVE_EN.search(w):
             continue
-        # Skip pure hex-like or overly numeric IDs
         alpha_n = sum(1 for c in w if c.isalpha())
         if alpha_n < 2:
             continue
         low = w.lower()
+        # Do not promote ordinary lowercase English words already in the built-in dict (e.g. the, there),
+        # so they never crowd out Chinese abbreviated pinyin in pure Chinese context.
+        if low in _STATIC_COMMON_LOWER and low not in _STATIC_PROPER_MAP:
+            continue
         total_counts[low] += 1
         cc = case_counts.setdefault(low, Counter())
         cc[w] += 1
@@ -87,7 +110,8 @@ def promote_from_text(text, min_hits=2, max_words=2000):
     for low, cnt in total_counts.most_common():
         if cnt < min_hits:
             break
-        best = case_counts[low].most_common(1)[0][0]
+        # Preserve canonical casing for built-in proper nouns (e.g. Qwen, LoRA, GPT)
+        best = _STATIC_PROPER_MAP.get(low) or case_counts[low].most_common(1)[0][0]
         promoted.append(best)
         if len(promoted) >= max_words:
             break
@@ -98,6 +122,9 @@ def promote_from_text(text, min_hits=2, max_words=2000):
             tmp.replace(USER_DICT_FILE)
         else:
             USER_DICT_FILE.unlink(missing_ok=True)
+            _USER_STAMP = -1
+            _USER_ENTRIES = []
+            _USER_KEYS = []
     except OSError:
         pass
     return promoted
@@ -128,12 +155,12 @@ def adapt_case(word, prefix):
     return word
 
 
-def lookup(prefix, limit=8, match_case=True):
+def lookup(prefix, limit=8, match_case=True, use_user=True):
     """Return up to `limit` frequency-ranked English completions for `prefix` (user-promoted terms first)."""
     if not prefix or not prefix.isascii() or not prefix.isalpha():
         return []
     entries, keys = _load()
-    u_entries, u_keys = _load_user()
+    u_entries, u_keys = _load_user() if use_user else ([], [])
     low = prefix.lower()
     has_upper = any(c.isupper() for c in prefix)
     merged = []
@@ -169,19 +196,22 @@ def lookup(prefix, limit=8, match_case=True):
     return out
 
 
-def lookup_proper(prefix, limit=3):
-    """Return canonical proper nouns/acronyms or user-promoted high-frequency English terms matching `prefix`."""
+def lookup_proper(prefix, limit=1, use_user=True):
+    """Return canonical proper nouns/acronyms or user-promoted non-common terms matching `prefix`."""
     if not prefix or len(prefix) < 3 or not prefix.isascii() or not prefix.isalpha():
         return []
     entries, keys = _load()
-    u_entries, u_keys = _load_user()
+    u_entries, u_keys = _load_user() if use_user else ([], [])
     low = prefix.lower()
     matches = []
     if u_entries:
         ulo = bisect_left(u_keys, low)
         uhi = bisect_left(u_keys, low + '{')
         for e in u_entries[ulo:uhi]:
-            matches.append((0, e[0], e[1], e[2]))
+            # Defense-in-depth: skip ordinary lowercase words even if present in an older user_en_words.txt
+            if e[0] in _STATIC_COMMON_LOWER and e[0] not in _STATIC_PROPER_MAP:
+                continue
+            matches.append((0, e[0], e[1], _STATIC_PROPER_MAP.get(e[0], e[2])))
     lo = bisect_left(keys, low)
     hi = bisect_left(keys, low + '{')
     for e in entries[lo:hi]:

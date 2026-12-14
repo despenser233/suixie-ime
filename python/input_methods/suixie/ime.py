@@ -557,7 +557,7 @@ class SuixieTextService(TextService):
                         ai_hits=[it for it in items if isinstance(it,(list,tuple)) and it[0].lstrip().isascii()]
                 except queue.Empty:
                     pass
-        dict_hits=en_dict.lookup(raw,limit=count,match_case=True)
+        dict_hits=en_dict.lookup(raw,limit=count,match_case=True,use_user=bool(self.options.get('learning',0)))
         out=[]
         seen=set()
         if len(raw)==1:
@@ -808,6 +808,8 @@ class SuixieTextService(TextService):
             self.clear()
             if saved_ctx:
                 self.context=saved_ctx
+                self.last_commit=time.monotonic()
+                self._start_prefetch(self.context,self._ctx_ver)
             return False  # pass the original key through to the application
         mode=self.options.get('mode',2)
         ch=symbol(e)
@@ -892,19 +894,20 @@ class SuixieTextService(TextService):
                     if cached_items:
                         syl=bool(self.rime_page and len(self.rime_page[0])==1 and code in rerank._char_pinyins().get(self.rime_page[0],()))
                         words=self.mixed_candidates(cached_items,syl)
-                    elif len(code)>=2 and (not self.rime_page or en_dict.is_english_context(context) or rerank.is_rime_unsegmented(self.code) or (len(code)>=3 and en_dict.lookup_proper(code,limit=1))):
+                    elif len(code)>=2 and (not self.rime_page or en_dict.is_english_context(context) or rerank.is_rime_unsegmented(self.code) or (len(code)>=3 and en_dict.lookup_proper(code,limit=1,use_user=bool(self.options.get('learning',0))))):
                         words=self.mixed_candidates([])
                 if context and code.isascii() and code.isalpha() and self.rime_page:
                     self._schedule_mt_scoring(context,code,stage1_items)
             elif not committed and (65<=k<=90 or k==VK_BACK):
                 code=self.code.lower().replace(' ','').replace("'",'')
+                use_user=bool(self.options.get('learning',0))
                 if code.isascii() and code.isalpha() and len(code)>=2:
                     if not self.rime_page or rerank.is_rime_unsegmented(self.code):
-                        dict_hits=en_dict.lookup(code,limit=self.options.get('count',5),match_case=False)
+                        dict_hits=en_dict.lookup(code,limit=self.options.get('count',5),match_case=False,use_user=use_user)
                         if dict_hits:
                             words=dict_hits
                     elif len(code)>=3:
-                        proper_hits=en_dict.lookup_proper(code,limit=2)
+                        proper_hits=en_dict.lookup_proper(code,limit=1,use_user=use_user)
                         if proper_hits and words:
                             words=([words[0]]+proper_hits+[w for w in words[1:] if w.lower() not in {p.lower() for p in proper_hits}])[:self.options.get('count',5)]
             self.display(words)
