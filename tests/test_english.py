@@ -20,10 +20,10 @@ assert en_dict.lookup('CONFIG')[0] == 'CONFIG' and 'CONFIGURATION' in en_dict.lo
 assert en_dict.lookup('iO')[0] == 'iOS'
 assert en_dict.lookup('GitH')[0] == 'GitHub'
 
-# 2. English context detector
-for ctx in ('I want to ', 'Hello, ', 'use Python ', 'I ', 'a '):
+# 2. English context detector (pure English vs isolated English term in Chinese)
+for ctx in ('I want to ', 'Hello, ', 'use Python ', 'I ', 'a ', '用 GitHub Actions '):
     assert en_dict.is_english_context(ctx), ctx
-for ctx in ('', '我觉得', '这是A', '第1个', '你好，'):
+for ctx in ('', '我觉得', '这是A', '第1个', '你好，', '这个 API ', '用 Python ', '看 GitHub '):
     assert not en_dict.is_english_context(ctx), ctx
 
 # 3. Rerank: English context prefers English over ambiguous Chinese syllables
@@ -41,6 +41,16 @@ for code, rime_page in [
     out_zh = rerank.rerank([], rime_page, code=code, syllable=True, count=5, context='我觉得')
     w_zh = [x[0] if isinstance(x, list) else x for x in out_zh]
     assert w_zh[0] == rime_page[0], (code, w_zh)
+
+# 3b. Isolated English term inside Chinese sentence preserves Chinese first word (EN->ZH)
+for ctx, code, rime_page, expected in [
+    ('这个 API ', 'de', ['的', '得', '地'], '的'),
+    ('用 Python ', 'shi', ['是', '时', '使'], '是'),
+    ('看 GitHub ', 'he', ['和', '喝', '合'], '和'),
+]:
+    out = rerank.rerank([], rime_page, code=code, syllable=True, count=5, context=ctx)
+    w = [x[0] if isinstance(x, list) else x for x in out]
+    assert w[0] == expected, (ctx, code, w)
 
 # 4. Rerank: long multi-token English word fallback when Rime returns empty
 out_cfg = rerank.rerank([], [], code='configur', syllable=False, count=5, context='修改一下')

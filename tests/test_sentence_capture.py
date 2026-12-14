@@ -57,6 +57,55 @@ assert ev.resolve(None) == '普通文本直接回退保存'
 ev.mark_dirty()
 assert ev.resolve(None) is None
 
+# 8b. Codex 7th-round adversarial cases
+# (a) Type ABCDE -> 5x backspace -> paste EDCBA -> REJECTED (evidence revoked!)
+ev.reset()
+ev.record_typed('ABCDE')
+for _ in range(5):
+    ev.record_backspace()
+assert not ev.typed_counts
+ev.mark_paste()
+assert ev.resolve('EDCBA') is None
+
+# (b) Type ABCDE -> 5x backspace -> retype VWXYZ -> ACCEPTED
+ev.reset()
+ev.record_typed('ABCDE')
+for _ in range(5):
+    ev.record_backspace()
+ev.record_typed('VWXYZ')
+assert ev.resolve('VWXYZ') == 'VWXYZ'
+
+# (c) Paired ABXCDE: X pasted -> REJECTED vs X cursor-moved & typed -> ACCEPTED
+ev.reset()
+ev.record_typed('ABCDE')
+ev.mark_paste()
+assert ev.resolve('ABXCDE') is None
+
+ev.reset()
+ev.record_typed('ABCDE')
+ev.mark_cursor_move()
+ev.record_typed('X')
+assert ev.resolve('ABXCDE') == 'ABXCDE'
+
+# (d) Reversed paste without Ctrl+V flag (same multiset, wrong order) -> REJECTED by LCS check
+ev.reset()
+ev.record_typed('ABCDE')
+assert ev.resolve('EDCBA') is None
+
+# (e) English period sentence splitting + decimal/version/URL/abbreviation preservation
+ev.reset()
+ev.record_typed('ABCDE.')
+assert ev.resolve('FGHIJ. ABCDE.') == 'ABCDE.'
+
+for intact in (
+    'price is 3.14 dollars',
+    'release v2.0 is ready',
+    'visit https://github.com/a today',
+    'Dr. Smith is here',
+):
+    parts = sentence_capture._split_sentences(intact)
+    assert parts == [intact], (intact, parts)
+
 # 9. End-to-end SuixieTextService integration with mocked UIA_READER
 tmp = tempfile.TemporaryDirectory()
 d = Path(tmp.name)
