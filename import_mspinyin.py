@@ -195,10 +195,9 @@ def import_ms_pinyin(ih_path=None, text_paths=None, rime_user_dir=None,
             existing[(w, code)] = 1
             oov_added += 1
 
-    if not dry_run and oov_added > 0:
-        _write_phrases_atomic(imp_file, existing)
-
     freq_seeded = 0
+    habits_payload = None
+    target_file = None
     if seed_freq and in_dict_words and max_freq_seed > 0:
         vocab = habits.vocabulary()
         target_file = Path(habits_file) if habits_file is not None else habits.FILE
@@ -225,8 +224,21 @@ def import_ms_pinyin(ih_path=None, text_paths=None, rime_user_dir=None,
             if data.get(k, 0) < 2:
                 data[k] = 2
                 freq_seeded += 1
-        if not dry_run and freq_seeded > 0:
-            private_store.write(target_file, json.dumps(data, sort_keys=True, separators=(',', ':')))
+        if freq_seeded > 0:
+            habits_payload = json.dumps(data, sort_keys=True, separators=(',', ':'))
+
+    if not dry_run:
+        wrote_imp = False
+        if oov_added > 0:
+            _write_phrases_atomic(imp_file, existing)
+            wrote_imp = True
+        if habits_payload is not None:
+            try:
+                private_store.write(target_file, habits_payload)
+            except OSError as exc:
+                if wrote_imp:
+                    raise OSError(f'Wrote {imp_file.name}, but failed writing {target_file.name}: {exc}') from exc
+                raise
 
     return {
         'source_ih': str(src_ih) if src_ih else None,

@@ -123,7 +123,7 @@ class TestImportMsPinyin(unittest.TestCase):
             self.assertEqual(imp_file.read_text(encoding='utf8'), corrupt_imp)
             imp_file.unlink()
 
-            # Corrupt phrase_counts.json must raise ValueError and not be overwritten.
+            # Corrupt phrase_counts.json must raise ValueError and not write mspinyin_import.txt or overwrite JSON.
             habits_file = d / 'phrase_counts.json'
             corrupt_json = '{bad json'
             habits_file.write_text(corrupt_json, encoding='utf8')
@@ -132,6 +132,18 @@ class TestImportMsPinyin(unittest.TestCase):
                     ih_path=ih, rime_user_dir=rime_dir, habits_file=habits_file,
                     seed_freq=True, dry_run=False,
                 )
+            self.assertFalse(imp_file.exists())
+            self.assertEqual(habits_file.read_text(encoding='utf8'), corrupt_json)
+
+            # Existing valid mspinyin_import.txt must also stay byte-identical if habits_file is corrupt.
+            existing_imp = b'# existing\n\xe6\x97\xa7\xe8\xaf\x8d\tjiuci\t1\n'
+            imp_file.write_bytes(existing_imp)
+            with self.assertRaises(ValueError):
+                import_mspinyin.import_ms_pinyin(
+                    ih_path=ih, rime_user_dir=rime_dir, habits_file=habits_file,
+                    seed_freq=True, dry_run=False,
+                )
+            self.assertEqual(imp_file.read_bytes(), existing_imp)
             self.assertEqual(habits_file.read_text(encoding='utf8'), corrupt_json)
 
     def test_rime_loads_mspinyin_import_without_overriding_top1(self):
