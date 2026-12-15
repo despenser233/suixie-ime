@@ -38,6 +38,7 @@ engine:
   translators:
     - punct_translator
     - table_translator@custom_phrase
+    - table_translator@mspinyin_import
     - script_translator
 
 speller:
@@ -74,6 +75,14 @@ custom_phrase:
   enable_completion: false
   enable_sentence: false
   initial_quality: 1
+
+mspinyin_import:
+  dictionary: ""
+  user_dict: mspinyin_import
+  db_class: stabledb
+  enable_completion: false
+  enable_sentence: false
+  initial_quality: -0.4995
 
 punctuator:
   import_preset: default
