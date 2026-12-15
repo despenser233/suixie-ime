@@ -42,8 +42,9 @@ class Predictor:
         mp = bind('model_default_params', Model)()
         mp.layers = 99
         models = ('Qwen3.5-0.8B-Base.gguf', 'Qwen3.5-0.8B-Base-Q4_K_M.gguf', 'Qwen3.5-2B-Base-Q4_K_M.gguf')
+        self.model_path = ROOT / models[model]
         self.model = bind('model_load_from_file', P, c.c_char_p, Model)(
-            os.fsencode(ROOT / models[model]), mp)
+            os.fsencode(self.model_path), mp)
         if not self.model:
             raise RuntimeError('Cannot load Base GGUF')
         cp = bind('context_default_params', Context)()
