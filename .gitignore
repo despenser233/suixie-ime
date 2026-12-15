@@ -24,6 +24,8 @@ __pycache__/
 *.dpapi
 learning_samples.txt
 user_en_words.txt
+phrase_counts.json
+code_prefs.json
 已提交正文/
 my_phrases.json
 phrase_candidates.json
