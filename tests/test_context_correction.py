@@ -383,6 +383,28 @@ class TestContextScopedAndUndoCorrection(unittest.TestCase):
         svc._flush_pending_disk_commit()
         self.assertEqual(enqueued_habits, [])
 
+    def test_single_letter_d_prior_is_monotonic_and_yields_to_high_conf_ai(self):
+        mem = rerank.PersonalMemory()
+        mem.restore_code_counts([('d', '的', 41)])
+        rime_d = ['的', '到', '大', '地', '但', '得', '对', '多']
+        # Monotonicity: AI giving '的' 1% must NEVER rank '的' lower than AI giving 0%.
+        out_no_de = rerank.rerank([['都', 0.25], ['对', 0.10], ['到', 0.05]], rime_d,
+                                  code='d', syllable=False, count=8, context='我觉得这个',
+                                  memory=mem, learning_on=True, dynamic=True, preedit='d')
+        out_1pct_de = rerank.rerank([['都', 0.25], ['的', 0.01], ['对', 0.10], ['到', 0.05]], rime_d,
+                                    code='d', syllable=False, count=8, context='我觉得这个',
+                                    memory=mem, learning_on=True, dynamic=True, preedit='d')
+        top_no_de = out_no_de[0][0] if isinstance(out_no_de[0], list) else out_no_de[0]
+        top_1pct = out_1pct_de[0][0] if isinstance(out_1pct_de[0], list) else out_1pct_de[0]
+        self.assertEqual(top_no_de, '的')
+        self.assertEqual(top_1pct, '的')
+        # High-confidence AI (>= 35%) still wins #1 while '的' stays near top.
+        out_high = rerank.rerank([['都', 0.40], ['的', 0.01], ['对', 0.10], ['到', 0.05]], rime_d,
+                                 code='d', syllable=False, count=8, context='我觉得这个',
+                                 memory=mem, learning_on=True, dynamic=True, preedit='d')
+        top_high = out_high[0][0] if isinstance(out_high[0], list) else out_high[0]
+        self.assertEqual(top_high, '都')
+
 
 if __name__ == '__main__':
     unittest.main()
