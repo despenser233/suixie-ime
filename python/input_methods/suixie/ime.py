@@ -96,6 +96,10 @@ class _CoalescedWriter:
                         valid=(gen==self._gen and target==self._target())
                     if valid:
                         habits.private_store.write(target,payload)
+                        if target==habits.FILE and target.parent==habits.ROOT:
+                            habits.LEGACY_FILE.unlink(missing_ok=True)
+                        elif target==habits.CODE_FILE and target.parent==habits.ROOT:
+                            habits.LEGACY_CODE_FILE.unlink(missing_ok=True)
                         with self._lock:
                             if gen==self._gen and target==self._target():
                                 self._written.add(str(target))
@@ -406,7 +410,7 @@ class SuixieTextService(TextService):
         if self._habits_restored or not self.options.get('learning',0):
             return
         self._habits_restored=True
-        if habits.CODE_FILE.exists():
+        if habits.CODE_FILE.exists() or (habits.CODE_FILE.parent==habits.ROOT and habits.LEGACY_CODE_FILE.exists()):
             try:
                 pairs=habits.code_counts()
                 if pairs:
@@ -414,7 +418,7 @@ class SuixieTextService(TextService):
                     self._code_prefs_present=True
             except (OSError,ValueError):
                 pass
-        if habits.FILE.exists():
+        if habits.FILE.exists() or (habits.FILE.parent==habits.ROOT and habits.LEGACY_FILE.exists()):
             with self._restore_lock:
                 if self._restore_started:
                     return

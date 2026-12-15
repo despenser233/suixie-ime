@@ -7,8 +7,10 @@ from pathlib import Path
 import json,hashlib,re,threading
 
 ROOT=resolve_root()
-FILE=ROOT/'phrase_counts.dpapi'
-CODE_FILE=ROOT/'code_prefs.dpapi'
+FILE=ROOT/'phrase_counts.json'
+LEGACY_FILE=ROOT/'phrase_counts.dpapi'
+CODE_FILE=ROOT/'code_prefs.json'
+LEGACY_CODE_FILE=ROOT/'code_prefs.dpapi'
 MAX_CODE_PREFS=512
 _SENSITIVE=re.compile('密码|验证|银行|支付|账号|口令|密钥|转账|医疗|身份证|信用卡')
 _ZH_WORD=re.compile(r'[一-龥]{2,8}')
@@ -38,8 +40,16 @@ def vocabulary():
         _vocab_cache={word:hashlib.sha256(word.encode()).hexdigest()[:24] for word in words}
         return _vocab_cache
 
+def _active_file(primary,legacy):
+    if primary.exists():
+        return primary
+    if primary.parent==ROOT and legacy.exists():
+        return legacy
+    return primary
+
 def counts():
-    data=json.loads(private_store.read(FILE) or '{}')
+    src=_active_file(FILE,LEGACY_FILE)
+    data=json.loads(private_store.read(src) or '{}')
     return {k:v for k,v in data.items() if len(k)==24 and type(v)==int and 0<v<=1000000}
 
 def selected(word):
@@ -49,6 +59,8 @@ def selected(word):
     data=counts()
     data[key]=min(data.get(key,0)+1,1000000)
     private_store.write(FILE,json.dumps(data,sort_keys=True,separators=(',',':')))
+    if FILE.parent==ROOT:
+        LEGACY_FILE.unlink(missing_ok=True)
 
 def ranked():
     data=counts()
@@ -64,7 +76,8 @@ def _valid_code_pair(code,word,hits):
 
 def code_counts():
     try:
-        data=json.loads(private_store.read(CODE_FILE) or '{}')
+        src=_active_file(CODE_FILE,LEGACY_CODE_FILE)
+        data=json.loads(private_store.read(src) or '{}')
     except (OSError,ValueError):
         return []
     if not isinstance(data,dict):
