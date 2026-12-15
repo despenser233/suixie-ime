@@ -249,6 +249,7 @@ class SuixieTextService(TextService):
         self._ctx_ver=0
         self._prefetch=None
         self._need_ready_prefetch=False
+        self._last_commit_op=None
 
     def _ensure_worker(self):
         global _worker
@@ -676,6 +677,7 @@ class SuixieTextService(TextService):
         self._invalidate_restore()
         self.quote_state.clear()
         self.after_number=False
+        self._last_commit_op=None
         self.flush_sentence(use_uia=False)
         self._habits.close()
         self._code_prefs.close()
@@ -690,6 +692,7 @@ class SuixieTextService(TextService):
         if forced:
             self.quote_state.clear()
             self.after_number=False
+            self._last_commit_op=None
             self.flush_sentence()
             self.clear()
 
@@ -713,6 +716,7 @@ class SuixieTextService(TextService):
                     self.after_number=ch.isdigit()
                     self.context=''
                     self._need_ready_prefetch=False
+                    self._last_commit_op=None
                     self.append_sentence(ch)
                     return False
         if not modified:
@@ -724,9 +728,11 @@ class SuixieTextService(TextService):
             if 49<=k<49+len(self.words): return True
         if not self.code:
             if k==VK_RETURN and not modified:
+                self._last_commit_op=None
                 self.flush_sentence()
                 self.context=''
             elif k==VK_SPACE and not modified:
+                self._last_commit_op=None
                 self.append_sentence(' ')
                 if self.context and time.monotonic()-self.last_commit<CONTEXT_TIMEOUT:
                     self.context=(self.context+' ')[-self.options.get('context',128):]
@@ -740,7 +746,16 @@ class SuixieTextService(TextService):
                 if self.context:
                     self.context=self.context[:-1]
                     self.last_commit=time.monotonic()
+                op=self._last_commit_op
+                if op is not None:
+                    if op['remaining']>0:
+                        op['remaining']-=1
+                        if op['remaining']==0:
+                            op['undone']=True
+                    else:
+                        self._last_commit_op=None
             elif 65<=k<=90 and (e.isKeyDown(VK_SHIFT) or e.isKeyToggled(VK_CAPITAL)) and not any(e.isKeyDown(v) for v in (VK_CONTROL,VK_MENU,91,92)):
+                self._last_commit_op=None
                 upper=bool(e.isKeyDown(VK_SHIFT))^bool(e.isKeyToggled(VK_CAPITAL))
                 letter=chr(k) if upper else chr(k+32)
                 self.append_sentence(letter)
@@ -750,6 +765,7 @@ class SuixieTextService(TextService):
                     self.context=(prefix+letter)[-self.options.get('context',128):]
                     self.last_commit=now
             elif k not in (VK_SHIFT,0xa0,0xa1,VK_CAPITAL):
+                self._last_commit_op=None
                 ctrl_down=bool(e.isKeyDown(VK_CONTROL))
                 shift_down=bool(e.isKeyDown(VK_SHIFT))
                 if (ctrl_down and k==86) or (shift_down and k==0x2d):  # Ctrl+V / Shift+Insert
@@ -826,6 +842,7 @@ class SuixieTextService(TextService):
         now=time.monotonic()
         prefix=self.context if now-self.last_commit<CONTEXT_TIMEOUT else ''
         self.clear()
+        self._last_commit_op=None
         self.after_number=ch.isdigit()
         self.setCommitString(text+out)
         self.append_sentence(text+out,end=(not is_decimal) and (out in '。！？!?' or out=='……'))
@@ -995,13 +1012,20 @@ class SuixieTextService(TextService):
             self.setCommitString(word)
             self.append_sentence(word)
             if chosen and self.options.get('learning',0):
+                op=self._last_commit_op
+                if op is not None and op['undone'] and commit_code and op['code']==commit_code and word!=op['word']:
+                    self.memory.unrecord(op['code'],op['word'],op['prefix'])
                 self.memory.record(commit_code,word,prefix,now)
+                self._last_commit_op=({'code':commit_code,'word':word,'prefix':prefix,'remaining':len(word),'undone':False}
+                                      if commit_code and word else None)
                 key_word=word.lstrip()
                 if commit_code and key_word and all('\u4e00'<=c<='\u9fff' for c in key_word):
                     rec=self.memory.entries.get((commit_code,key_word))
                     if rec is not None and rec[0]>=2:
                         self._code_prefs.enqueue(commit_code,key_word,rec[0])
                 self._habits.enqueue(word)
+            else:
+                self._last_commit_op=None
             if self.options.get('learning',0):
                 self._learn_committed(word)
             if self.predict and not raw and self.options.get('ai',1):

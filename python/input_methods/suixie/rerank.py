@@ -154,6 +154,18 @@ class PersonalMemory:
             self.by_code.setdefault(code, set()).add(word)
             self.entries.move_to_end(key)
 
+    def _unbump(self, table, key):
+        rec = table.get(key)
+        if rec is None:
+            return
+        if rec[0] <= 1:
+            del table[key]
+            if table is self.entries:
+                self._drop_from_indexes(key)
+        else:
+            rec[0] -= 1
+            rec[1] = None
+
     def record(self, code, word, context='', now=None):
         if not word:
             return
@@ -166,10 +178,38 @@ class PersonalMemory:
             self._bump(self.entries, ('', key_word), self.max_entries, now)
             self._index_abbrevs(key_word)
         if context and len(context) >= 2:
-            for n in (6, 4, 2):
+            for n in (2, 4, 6):
                 if len(context) >= n:
                     self._bump(self.ctx_entries, (context[-n:], code, key_word), self.max_ctx, now)
-                    break
+
+    def unrecord(self, code, word, context=''):
+        """Undo one accidental selection's personal boosts without applying global negative penalty."""
+        if not word:
+            return
+        code = (code or '').lower()
+        key_word = word.lstrip()
+        if code:
+            self._unbump(self.entries, (code, key_word))
+        if 2 <= len(key_word) <= 4 and all('\u4e00' <= c <= '\u9fff' for c in key_word):
+            self._unbump(self.entries, ('', key_word))
+        if context and len(context) >= 2:
+            for n in (2, 4, 6):
+                if len(context) >= n:
+                    self._unbump(self.ctx_entries, (context[-n:], code, key_word))
+
+    def context_match(self, code, word, context=''):
+        """Return longest-suffix context match strength in [0.0, 1.0], or 0.0 if unmatched."""
+        if not context or len(context) < 2 or not word:
+            return 0.0
+        key_word = word.lstrip()
+        code = (code or '').lower()
+        for n in (6, 4, 2):
+            if len(context) >= n:
+                crec = self.ctx_entries.get((context[-n:], code, key_word))
+                if crec is not None:
+                    ctx_scale = 1.0 if n >= 4 else 0.85
+                    return min(1.0, (math.log1p(float(crec[0])) / math.log1p(3.0)) * ctx_scale)
+        return 0.0
 
     def score(self, code, word, context='', now=None):
         """Return (personal_freq_score, recency_score) both in [0.0, 1.0]."""
@@ -178,6 +218,7 @@ class PersonalMemory:
         now = time.monotonic() if now is None else now
         hits = 0.0
         ctx_hits = 0.0
+        ctx_len = 0
         best_recency = 0.0
         rec = self.entries.get((code, key_word)) if code else None
         code_hits = float(rec[0]) if rec is not None else 0.0
@@ -189,19 +230,23 @@ class PersonalMemory:
             best_recency = max(best_recency, 0.5 * math.exp(-max(0.0, now - grec[1]) / self.tau))
         hits = max(code_hits, global_hits)
         if context and len(context) >= 2:
+            # Longest-match-only backoff (6 -> 4 -> 2) so one selection never scores three times.
             for n in (6, 4, 2):
                 if len(context) >= n:
                     crec = self.ctx_entries.get((context[-n:], code, key_word))
                     if crec is not None:
-                        ctx_hits = crec[0]
-                        best_recency = max(best_recency, math.exp(-max(0.0, now - crec[1]) / self.tau))
+                        ctx_hits = float(crec[0])
+                        ctx_len = n
+                        if crec[1] is not None:
+                            best_recency = max(best_recency, math.exp(-max(0.0, now - crec[1]) / self.tau))
                         break
         if hits <= 0.0 and ctx_hits <= 0.0:
             return 0.0, 0.0
         base_freq = min(1.0, math.log1p(hits) / math.log1p(12.0))
-        ctx_freq = min(1.0, math.log1p(ctx_hits) / math.log1p(4.0))
-        # Context-matched selection dominates global frequency, while repeated exact-code hits rise cleanly.
-        freq_score = min(1.0, 0.70 * base_freq + 0.85 * ctx_freq)
+        ctx_scale = 1.0 if ctx_len >= 4 else 0.80
+        ctx_freq = min(1.0, (math.log1p(ctx_hits) / math.log1p(3.0)) * ctx_scale)
+        # Context-matched selection dominates global frequency; fallback cleanly to code/global freq.
+        freq_score = min(1.0, max(0.70 * base_freq, 0.35 * base_freq + 0.85 * ctx_freq))
         return freq_score, best_recency
 
 
@@ -698,8 +743,10 @@ def rerank(items, rime_page, code='', syllable=False, count=5, context='',
                 if (rime_rank is None or used_single_prior) and ai_prob is None:
                     # Recalled personal candidate (from page 2+): give moderate frequency boost so repeated hits surface on page 1.
                     score += 0.14 * pers_s
-                if context and len(context) >= 2 and pers_s > 0.5:
-                    score += 0.08 * (pers_s - 0.35)
+                if context and len(context) >= 2:
+                    ctx_s = memory.context_match(code, w, context)
+                    if ctx_s > 0.0:
+                        score += 0.14 * ctx_s
         scored.append((-round(score, 9), seq, w, ai_prob))
 
     scored.sort(key=lambda x: (x[0], x[1]))
