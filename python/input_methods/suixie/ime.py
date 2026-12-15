@@ -90,16 +90,21 @@ class _CoalescedWriter:
                 target=self._target()
                 self._busy=True
             try:
-                payload=self._build_payload(target,batch)
+                built=self._build_payload(target,batch)
+                if isinstance(built,tuple):
+                    payload,clean_legacy=built
+                else:
+                    payload,clean_legacy=built,True
                 if payload is not None:
                     with self._lock:
                         valid=(gen==self._gen and target==self._target())
                     if valid:
                         habits.private_store.write(target,payload)
-                        if target==habits.FILE and target.parent==habits.ROOT:
-                            habits.LEGACY_FILE.unlink(missing_ok=True)
-                        elif target==habits.CODE_FILE and target.parent==habits.ROOT:
-                            habits.LEGACY_CODE_FILE.unlink(missing_ok=True)
+                        if clean_legacy:
+                            if target==habits.FILE and target.parent==habits.LEGACY_FILE.parent:
+                                habits.LEGACY_FILE.unlink(missing_ok=True)
+                            elif target==habits.CODE_FILE and target.parent==habits.LEGACY_CODE_FILE.parent:
+                                habits.LEGACY_CODE_FILE.unlink(missing_ok=True)
                         with self._lock:
                             if gen==self._gen and target==self._target():
                                 self._written.add(str(target))
@@ -133,10 +138,17 @@ class _HabitsWriter(_CoalescedWriter):
                 deltas[k]=deltas.get(k,0)+c
         if not deltas:
             return None
-        data=habits.counts() if target==habits.FILE else {}
+        data={}
+        clean_legacy=True
+        if target==habits.FILE and habits.active_file().exists():
+            try:
+                data=habits.counts()
+            except (OSError,ValueError):
+                data={}
+                clean_legacy=False
         for k,c in deltas.items():
             data[k]=min(data.get(k,0)+c,1000000)
-        return json.dumps(data,sort_keys=True,separators=(',',':'))
+        return json.dumps(data,sort_keys=True,separators=(',',':')),clean_legacy
 
 
 class _CodePrefsWriter(_CoalescedWriter):
@@ -157,15 +169,20 @@ class _CodePrefsWriter(_CoalescedWriter):
 
     def _build_payload(self,target,batch):
         merged={}
-        if target==habits.CODE_FILE and target.exists():
-            for code,word,hits in habits.code_counts():
-                merged[(code,word)]=hits
+        clean_legacy=True
+        if target==habits.CODE_FILE and habits.active_code_file().exists():
+            try:
+                for code,word,hits in habits.code_counts(strict=True):
+                    merged[(code,word)]=hits
+            except (OSError,ValueError):
+                merged={}
+                clean_legacy=False
         for key,hits in batch.items():
             if hits>=2 and hits>merged.get(key,0):
                 merged[key]=min(1000,int(hits))
         if not merged:
             return None
-        return habits.format_code_counts(merged)
+        return habits.format_code_counts(merged),clean_legacy
 
 PUNCT={',':'，','.':'。','?':'？','!':'！',':':'：',';':'；','(':'（',')':'）',
        '[':'【',']':'】','<':'《','>':'》','\\':'、','^':'……','_':'——'}
@@ -213,8 +230,8 @@ class SuixieTextService(TextService):
         self.sentence_time=0
         self._evidence=sentence_capture.SentenceEvidence()
         self.memory=rerank.PersonalMemory()
-        self._habits_present=habits.FILE.exists()
-        self._code_prefs_present=habits.CODE_FILE.exists()
+        self._habits_present=habits.active_file().exists()
+        self._code_prefs_present=habits.active_code_file().exists()
         self._habits_restored=False
         self._habits=_HabitsWriter()
         self._code_prefs=_CodePrefsWriter()
@@ -351,13 +368,14 @@ class SuixieTextService(TextService):
                 self._mt_inflight.discard(inflight_key)
 
     @staticmethod
-    def _was_cleared(path,had_flag,writer):
-        present=path.exists()
+    def _was_cleared(path,had_flag,writer,legacy=None):
+        src=path if path.exists() else (legacy if legacy is not None and path.parent==legacy.parent and legacy.exists() else path)
+        present=src.exists()
         had_file=had_flag or writer.had_write(path)
         cleared=had_file and not present
         if present and had_file:
             try:
-                if path.stat().st_size<=2:
+                if src.stat().st_size<=2:
                     cleared=True
             except OSError:
                 cleared=True
@@ -392,8 +410,8 @@ class SuixieTextService(TextService):
         self._poll_restore()
 
     def _sync_habits(self):
-        h_present,h_cleared=self._was_cleared(habits.FILE,self._habits_present,self._habits)
-        c_present,c_cleared=self._was_cleared(habits.CODE_FILE,self._code_prefs_present,self._code_prefs)
+        h_present,h_cleared=self._was_cleared(habits.FILE,self._habits_present,self._habits,habits.LEGACY_FILE)
+        c_present,c_cleared=self._was_cleared(habits.CODE_FILE,self._code_prefs_present,self._code_prefs,habits.LEGACY_CODE_FILE)
         if h_cleared or c_cleared:
             self._habits.invalidate()
             self._code_prefs.invalidate()
@@ -410,7 +428,7 @@ class SuixieTextService(TextService):
         if self._habits_restored or not self.options.get('learning',0):
             return
         self._habits_restored=True
-        if habits.CODE_FILE.exists() or (habits.CODE_FILE.parent==habits.ROOT and habits.LEGACY_CODE_FILE.exists()):
+        if habits.active_code_file().exists():
             try:
                 pairs=habits.code_counts()
                 if pairs:
@@ -418,7 +436,7 @@ class SuixieTextService(TextService):
                     self._code_prefs_present=True
             except (OSError,ValueError):
                 pass
-        if habits.FILE.exists() or (habits.FILE.parent==habits.ROOT and habits.LEGACY_FILE.exists()):
+        if habits.active_file().exists():
             with self._restore_lock:
                 if self._restore_started:
                     return
@@ -576,7 +594,7 @@ class SuixieTextService(TextService):
                 ai_hits=[it for it in src if isinstance(it,(list,tuple)) and it[0].lstrip().isascii()]
             elif isinstance(self.predict,Bridge) and self.predict.ready.is_set() and (not context or self.initials):
                 job=self.predict.submit(dict(context=context,spelling=low,mode=self.options.get('mode',2),
-                                             mixed=True,count=count))
+                                             mixed=True,count=count,learning=int(bool(self.options.get('learning',0)))))
                 try:
                     if job is not None:
                         result=job.get(timeout=.030)
@@ -910,7 +928,7 @@ class SuixieTextService(TextService):
                 elif (code.isascii() and code.isalpha() and isinstance(self.predict,Bridge)
                       and self.predict.ready.is_set() and (not context or self.initials)):
                     job=self.predict.submit(dict(context=context,spelling=code,mode=mode,mixed=True,
-                                                 count=self.options.get('count',5)))
+                                                 count=self.options.get('count',5),learning=int(bool(self.options.get('learning',0)))))
                     try:
                         if job is not None:
                             result=job.get(timeout=.030)

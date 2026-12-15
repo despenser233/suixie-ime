@@ -40,15 +40,22 @@ def vocabulary():
         _vocab_cache={word:hashlib.sha256(word.encode()).hexdigest()[:24] for word in words}
         return _vocab_cache
 
-def _active_file(primary,legacy):
-    if primary.exists():
-        return primary
-    if primary.parent==ROOT and legacy.exists():
-        return legacy
-    return primary
+def active_file():
+    if FILE.exists():
+        return FILE
+    if FILE.parent==LEGACY_FILE.parent and LEGACY_FILE.exists():
+        return LEGACY_FILE
+    return FILE
+
+def active_code_file():
+    if CODE_FILE.exists():
+        return CODE_FILE
+    if CODE_FILE.parent==LEGACY_CODE_FILE.parent and LEGACY_CODE_FILE.exists():
+        return LEGACY_CODE_FILE
+    return CODE_FILE
 
 def counts():
-    src=_active_file(FILE,LEGACY_FILE)
+    src=active_file()
     data=json.loads(private_store.read(src) or '{}')
     return {k:v for k,v in data.items() if len(k)==24 and type(v)==int and 0<v<=1000000}
 
@@ -59,7 +66,7 @@ def selected(word):
     data=counts()
     data[key]=min(data.get(key,0)+1,1000000)
     private_store.write(FILE,json.dumps(data,sort_keys=True,separators=(',',':')))
-    if FILE.parent==ROOT:
+    if FILE.parent==LEGACY_FILE.parent:
         LEGACY_FILE.unlink(missing_ok=True)
 
 def ranked():
@@ -74,13 +81,18 @@ def _valid_code_pair(code,word,hits):
         return False
     return type(hits) is int and 2<=hits<=1000
 
-def code_counts():
+def code_counts(strict=False):
     try:
-        src=_active_file(CODE_FILE,LEGACY_CODE_FILE)
-        data=json.loads(private_store.read(src) or '{}')
+        src=active_code_file()
+        raw=private_store.read(src)
+        data=json.loads(raw or '{}')
     except (OSError,ValueError):
+        if strict:
+            raise
         return []
     if not isinstance(data,dict):
+        if strict:
+            raise ValueError('invalid code_prefs payload')
         return []
     out=[]
     for raw_key,hits in data.items():
