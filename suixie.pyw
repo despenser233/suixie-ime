@@ -367,7 +367,8 @@ class Window(QWidget):
         row(box,self.progress,None,self.manualTrainButton,self.trainButton)
         box.addWidget(label(f'新增样本满 {learning.THRESHOLD} 字时自动训练。请保持设置中心在托盘运行。','caption'))
         box=card(v,'词库导入')
-        row(box,label('自动提取本机微软拼音的个人自学习词条（人名、专名与高频词），仅保存在本机。','caption'),None,button('导入微软拼音词库',self.import_ms_pinyin_dict,'outline'))
+        box.addWidget(label('可导入微软拼音个人词库或自定义 UTF-8 词表，仅导入词库外新词到独立文件，不改动手工 custom_phrase.txt。','caption'))
+        row(box,None,button('导入微软拼音词库',self.import_ms_pinyin_dict,'outline'),button('导入 TXT 词表',self.import_txt_dict,'outline'),button('撤销导入',self.clear_imported_dict,'outline'))
         box=card(v,'隐私与存储')
         box.addWidget(label('训练样本以明文保存在本机。可在「样本与微调」查看或清除。','muted'))
         box.addWidget(label('模型文件保存在本机，未加密。','caption'))
@@ -455,38 +456,62 @@ class Window(QWidget):
             return
         self.begin_training(False)
 
-    def import_ms_pinyin_dict(self):
+    def _run_vocab_import(self,ih,extra_txt,source_label):
         import import_mspinyin
-        ih=import_mspinyin.default_ih_path()
-        extra_txt=[]
-        if ih is None:
-            picked,_=QFileDialog.getOpenFileName(self,'选择微软拼音词库或词表文件','','词库文件 (ChsPinyinIH.dat *.txt);;所有文件 (*)')
-            if not picked: return
-            if picked.lower().endswith('.txt'): extra_txt=[picked]
-            else: ih=Path(picked)
         try:
-            preview=import_mspinyin.import_ms_pinyin(ih_path=ih,text_paths=extra_txt,dry_run=True)
+            preview=import_mspinyin.import_ms_pinyin(ih_path=ih,text_paths=extra_txt,seed_freq=False,dry_run=True)
         except (OSError,ValueError) as exc:
-            QMessageBox.warning(self,'无法解析',f'读取微软拼音词库失败：{exc}')
+            QMessageBox.warning(self,'无法解析',f'读取{source_label}失败：{exc}')
             return
-        if preview['oov_added']==0 and preview['freq_seeded']==0:
-            QMessageBox.information(self,'无需导入',f"共扫描 {preview['extracted_total']} 条中文词条，均已在当前词库中。")
+        if preview['oov_added']==0:
+            QMessageBox.information(self,'无需导入',f"共扫描 {preview['extracted_total']} 条有效中文词条（词典内匹配 {preview['in_dict_total']} 条），没有需要新增的词库外词条。")
             return
-        msg=(f"从微软拼音检测到 {preview['extracted_total']} 条有效中文词条：\n"
-             f"· 新增词库外个人词（人名/专名等）：{preview['oov_added']} 条\n"
-             f"· 预热词库内高频词频：{preview['freq_seeded']} 条\n\n"
-             f"导入后仅保存在本机，确定继续吗？")
-        if QMessageBox.question(self,'导入微软拼音词库',msg)!=QMessageBox.Yes:
+        msg=(f"从{source_label}检测到 {preview['extracted_total']} 条有效中文词条：\n"
+             f"· 将新增词库外个人词（人名/专名等）：{preview['oov_added']} 条\n"
+             f"· 词典内匹配词（保持默认词频不预热）：{preview['in_dict_total']} 条\n\n"
+             f"注意：导入词条将以 UTF-8 明文保存在本机独立文件 mspinyin_import.txt，\n"
+             f"敏感词过滤无法覆盖所有隐私词条；可随时点「撤销导入」移除，不影响手工 custom_phrase.txt。\n"
+             f"确定继续导入吗？")
+        if QMessageBox.question(self,f'导入{source_label}',msg)!=QMessageBox.Yes:
             return
         try:
-            res=import_mspinyin.import_ms_pinyin(ih_path=ih,text_paths=extra_txt,dry_run=False)
+            res=import_mspinyin.import_ms_pinyin(ih_path=ih,text_paths=extra_txt,seed_freq=False,dry_run=False)
         except (OSError,ValueError) as exc:
             QMessageBox.warning(self,'导入失败',f'写入词库失败：{exc}')
             return
         QMessageBox.information(self,'导入完成',
-            f"已导入 {res['oov_added']} 条词库外个人词并预热 {res['freq_seeded']} 条高频词。\n"
-            f"新词保存在：{res['custom_phrase_path']}\n"
+            f"已导入 {res['oov_added']} 条词库外个人词。\n"
+            f"保存路径：{res['import_phrase_path']}\n"
             f"（新词将在下次重启输入法后生效）")
+
+    def import_ms_pinyin_dict(self):
+        import import_mspinyin
+        ih=import_mspinyin.default_ih_path()
+        if ih is None:
+            picked,_=QFileDialog.getOpenFileName(self,'选择微软拼音 ChsPinyinIH.dat','','微软拼音词库 (ChsPinyinIH.dat);;所有文件 (*)')
+            if not picked: return
+            ih=Path(picked)
+        self._run_vocab_import(ih,[],'微软拼音词库')
+
+    def import_txt_dict(self):
+        picked,_=QFileDialog.getOpenFileName(self,'选择 UTF-8 词表文件','','文本词表 (*.txt);;所有文件 (*)')
+        if not picked: return
+        self._run_vocab_import(None,[picked],'TXT 词表')
+
+    def clear_imported_dict(self):
+        import import_mspinyin
+        p=import_mspinyin.import_phrase_path()
+        if not p.exists():
+            QMessageBox.information(self,'无导入词库','当前没有已导入的 mspinyin_import.txt 文件。')
+            return
+        if QMessageBox.question(self,'撤销导入',f'确定删除导入词库 {p.name} 吗？\n手工维护的 custom_phrase.txt 不会被删除。')!=QMessageBox.Yes:
+            return
+        try:
+            p.unlink(missing_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self,'删除失败',f'无法删除 {p.name}：{exc}')
+            return
+        QMessageBox.information(self,'已撤销导入',f'已删除 {p.name}（重启输入法后生效）。')
 
     def begin_training(self,automatic):
         self.auto_training=automatic
@@ -593,7 +618,7 @@ class Window(QWidget):
                     if p_ime not in sys.path: sys.path.insert(0,p_ime)
                     from input_methods.suixie import rime_engine
                     rime_engine.request_reset_userdb()
-                    (rime_engine.default_user_dir()/'custom_phrase.txt').unlink(missing_ok=True)
+                    (rime_engine.default_user_dir()/'mspinyin_import.txt').unlink(missing_ok=True)
                     for m in (0,2):
                         p=learning.model_for(m)
                         p.with_suffix('.staged').unlink(missing_ok=True)

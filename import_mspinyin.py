@@ -17,7 +17,6 @@ from input_methods.suixie import habits, private_store, rerank, rime_engine
 _IH_MAGIC = b'\x55\xaa\x88\x80'
 _IH_SKIP_BYTES = 0x1000
 _SENSITIVE = re.compile(r'密码|验证|校验|银行|支付|账号|口令|密钥|转账|医疗|身份证|信用卡|安全码|动态码')
-_NULL_TERM_ZH = re.compile(r'(?:^|\x00)([\u4e00-\u9fff]{2,8})(?:\x00|$)')
 _PURE_ZH = re.compile(r'^[\u4e00-\u9fff]{2,8}$')
 _PURE_PY = re.compile(r'^[a-z]{2,48}$')
 
@@ -59,7 +58,9 @@ def extract_from_ih(path, valid_chars=None):
     decoded = body.decode('utf-16le', errors='ignore')
     seen = set()
     out = []
-    for word in _NULL_TERM_ZH.findall(decoded):
+    for word in decoded.split('\x00'):
+        if not _PURE_ZH.fullmatch(word):
+            continue
         if word in seen or _SENSITIVE.search(word):
             continue
         if chars and not all(c in chars for c in word):
@@ -111,32 +112,37 @@ def word_to_code(word, char_pinyins=None):
     return code if _PURE_PY.fullmatch(code) else ''
 
 
+def import_phrase_path(rime_user_dir=None):
+    base = Path(rime_user_dir) if rime_user_dir is not None else rime_engine.default_user_dir()
+    return base / 'mspinyin_import.txt'
+
+
 def custom_phrase_path(rime_user_dir=None):
     base = Path(rime_user_dir) if rime_user_dir is not None else rime_engine.default_user_dir()
     return base / 'custom_phrase.txt'
 
 
-def _read_existing_custom_phrases(path):
+def _read_existing_phrases(path):
     entries = {}
     if not path.exists():
         return entries
-    try:
-        for line in path.read_text(encoding='utf8').splitlines():
-            s = line.strip()
-            if not s or s.startswith('#'):
-                continue
-            parts = s.split('\t')
-            if len(parts) >= 2 and parts[0] and parts[1]:
-                weight = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 1
-                entries[(parts[0], parts[1])] = max(weight, entries.get((parts[0], parts[1]), 0))
-    except OSError:
-        pass
+    for lineno, line in enumerate(path.read_text(encoding='utf8').splitlines(), 1):
+        s = line.strip()
+        if not s or s.startswith('#'):
+            continue
+        parts = s.split('\t')
+        if len(parts) < 2 or not parts[0] or not parts[1]:
+            raise ValueError(f'Malformed line {lineno} in {path.name}')
+        if len(parts) >= 3 and not parts[2].isdigit():
+            raise ValueError(f'Invalid weight at line {lineno} in {path.name}')
+        weight = int(parts[2]) if len(parts) >= 3 else 1
+        entries[(parts[0], parts[1])] = max(weight, entries.get((parts[0], parts[1]), 0))
     return entries
 
 
-def _write_custom_phrases_atomic(path, entries):
+def _write_phrases_atomic(path, entries):
     path.parent.mkdir(parents=True, exist_ok=True)
-    header = '# Rime custom_phrase (UTF-8, imported from Microsoft Pinyin / user list)\n# format: word<TAB>pinyin<TAB>weight\n'
+    header = '# Rime mspinyin_import (UTF-8, imported from Microsoft Pinyin / user list)\n# format: word<TAB>pinyin<TAB>weight\n'
     lines = [f'{word}\t{code}\t{weight}\n' for (word, code), weight in entries.items()]
     content = header + ''.join(lines)
     tmp_path = path.parent / f'.{path.name}.{os.getpid()}.tmp'
@@ -152,14 +158,14 @@ def _write_custom_phrases_atomic(path, entries):
 
 
 def import_ms_pinyin(ih_path=None, text_paths=None, rime_user_dir=None,
-                     habits_file=None, dict_path=None, seed_freq=True,
+                     habits_file=None, dict_path=None, seed_freq=False,
                      max_freq_seed=1000, dry_run=False):
-    """Import OOV personal words into Rime custom_phrase.txt and optionally seed known-word counts."""
+    """Import OOV personal words into Rime mspinyin_import.txt and optionally seed known-word counts."""
     char_py = rerank._char_pinyins()
     valid_chars = set(char_py.keys())
     known = _load_rime_known_words(dict_path)
 
-    src_ih = Path(ih_path) if ih_path is not None else default_ih_path()
+    src_ih = Path(ih_path) if ih_path is not None else (None if text_paths else default_ih_path())
     word_pairs = []  # list of (word, explicit_code)
     seen_words = set()
     if src_ih is not None and src_ih.exists():
@@ -173,8 +179,8 @@ def import_ms_pinyin(ih_path=None, text_paths=None, rime_user_dir=None,
                 seen_words.add((w, code))
                 word_pairs.append((w, code))
 
-    cp_file = custom_phrase_path(rime_user_dir)
-    existing = _read_existing_custom_phrases(cp_file)
+    imp_file = import_phrase_path(rime_user_dir)
+    existing = _read_existing_phrases(imp_file)
     oov_added = 0
     in_dict_words = []
 
@@ -190,28 +196,33 @@ def import_ms_pinyin(ih_path=None, text_paths=None, rime_user_dir=None,
             oov_added += 1
 
     if not dry_run and oov_added > 0:
-        _write_custom_phrases_atomic(cp_file, existing)
+        _write_phrases_atomic(imp_file, existing)
 
     freq_seeded = 0
-    if seed_freq and in_dict_words:
+    if seed_freq and in_dict_words and max_freq_seed > 0:
         vocab = habits.vocabulary()
         target_file = Path(habits_file) if habits_file is not None else habits.FILE
-        try:
-            raw = private_store.read(target_file) if target_file.exists() else (
-                private_store.read(habits.active_file()) if habits_file is None else ''
-            )
-            data = json.loads(raw or '{}')
+        src_file = target_file if target_file.exists() else (
+            habits.active_file() if habits_file is None else None
+        )
+        if src_file is not None and src_file.exists():
+            raw = private_store.read(src_file)
+            data = json.loads(raw) if raw.strip() else {}
             if not isinstance(data, dict):
-                data = {}
-        except (OSError, ValueError):
+                raise ValueError(f'Invalid JSON object in {src_file.name}')
+        else:
             data = {}
+        eligible_keys = []
+        seen_keys = set()
         for w in in_dict_words:
-            if freq_seeded >= max_freq_seed:
-                break
             if not (2 <= len(w) <= 4):
                 continue
             k = vocab.get(w)
-            if k is not None and data.get(k, 0) < 2:
+            if k is not None and k not in seen_keys:
+                seen_keys.add(k)
+                eligible_keys.append(k)
+        for k in eligible_keys[:max_freq_seed]:
+            if data.get(k, 0) < 2:
                 data[k] = 2
                 freq_seeded += 1
         if not dry_run and freq_seeded > 0:
@@ -220,10 +231,12 @@ def import_ms_pinyin(ih_path=None, text_paths=None, rime_user_dir=None,
     return {
         'source_ih': str(src_ih) if src_ih else None,
         'extracted_total': len(word_pairs),
+        'in_dict_total': len(in_dict_words),
         'oov_added': oov_added,
         'oov_total': len(existing),
         'freq_seeded': freq_seeded,
-        'custom_phrase_path': str(cp_file),
+        'import_phrase_path': str(imp_file),
+        'custom_phrase_path': str(imp_file),
     }
 
 
@@ -232,9 +245,10 @@ def main():
     ap = argparse.ArgumentParser(description='Import Microsoft Pinyin personal words into Suixie IME.')
     ap.add_argument('--ih', help='Path to ChsPinyinIH.dat (auto-detected if omitted)')
     ap.add_argument('--txt', action='append', default=[], help='Additional UTF-8 word list .txt')
+    ap.add_argument('--seed-freq', action='store_true', help='Also seed in-dict word counts to 2 (off by default)')
     ap.add_argument('--dry-run', action='store_true', help='Preview counts without writing files')
     args = ap.parse_args()
-    res = import_ms_pinyin(ih_path=args.ih, text_paths=args.txt, dry_run=args.dry_run)
+    res = import_ms_pinyin(ih_path=args.ih, text_paths=args.txt, seed_freq=args.seed_freq, dry_run=args.dry_run)
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 
