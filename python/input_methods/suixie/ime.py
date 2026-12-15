@@ -227,6 +227,26 @@ class SuixieTextService(TextService):
         self._mt_model_key=None
         self._ctx_ver=0
         self._prefetch=None
+        self._need_ready_prefetch=False
+
+    def _ensure_worker(self):
+        global _worker
+        if self.client is not None and self.options.get('ai',1):
+            if _worker is None: _worker=Bridge()
+            self.predict=_worker
+
+    def _maybe_recover_prefetch(self):
+        if not self._need_ready_prefetch:
+            return
+        if not self.options.get('ai',1) or not self.context:
+            self._need_ready_prefetch=False
+            return
+        if time.monotonic()-self.last_commit>=CONTEXT_TIMEOUT:
+            self._need_ready_prefetch=False
+            return
+        if isinstance(self.predict,Bridge) and self.predict.ready.is_set():
+            self._need_ready_prefetch=False
+            self._start_prefetch(self.context,self._ctx_ver)
 
     def _start_prefetch(self,context,ver):
         if not context or not self.options.get('ai',1):
@@ -453,12 +473,17 @@ class SuixieTextService(TextService):
                          candFontSize=round(opt('size',14)*.75),candPerRow=8 if opt('layout',0) else 1,candUseCursor=True)
         if not opt('ai',1):
             self._prefetch=None
+            self._need_ready_prefetch=False
             self._ctx_ver+=1
             if not self.code: self.clear()
+        else:
+            self._ensure_worker()
 
     def onActivate(self):
         self._active=True
         self.sync(True)
+        # Start the 64-bit AI worker early (when AI is enabled) so it overlaps with Rime init.
+        self._ensure_worker()
         # Load once during activation, before the first spelling hits the scorer.
         if rerank.ENABLED and self.options.get('rerank',1):
             rerank._char_pinyins()
@@ -466,10 +491,6 @@ class SuixieTextService(TextService):
         if self.rime is None: self.rime=session()
         if self.options.get("learning"):
             self._restore_habits()
-        global _worker
-        if self.client is not None:
-            if _worker is None: _worker=Bridge()
-            self.predict=_worker
 
     def mixed_candidates(self,items,syllable=False):
         # Keep native indices for Rime's partial conversions and learning.
@@ -521,6 +542,7 @@ class SuixieTextService(TextService):
     def clear(self):
         self._invalidate_mt_cache(clear_entries=True)
         self._prefetch=None
+        self._need_ready_prefetch=False
         self._ctx_ver+=1
         self.initials={}
         if self.rime and self.code: self.rime.step("clear")
@@ -541,6 +563,7 @@ class SuixieTextService(TextService):
         recent=now-self.last_commit<CONTEXT_TIMEOUT
         context=self.context if recent else ''
         if recent and not self.initials:
+            self._maybe_recover_prefetch()
             self._poll_prefetch()
         ai_hits=[]
         if self.options.get('ai',1):
@@ -667,6 +690,7 @@ class SuixieTextService(TextService):
                         return True
                     self.after_number=ch.isdigit()
                     self.context=''
+                    self._need_ready_prefetch=False
                     self.append_sentence(ch)
                     return False
         if not modified:
@@ -716,6 +740,7 @@ class SuixieTextService(TextService):
             self.after_number=False
             self.pending=self.refresh_key=None
             self._prefetch=None
+            self._need_ready_prefetch=False
             self._ctx_ver+=1
             if self.words or self.showCandidates:
                 self.dismiss_key=k
@@ -791,10 +816,13 @@ class SuixieTextService(TextService):
             # Mid-sentence punctuation (，、：；) pops up AI next-word predictions immediately;
             # sentence-ending punctuation and quotes silently prefetch initials without popping up.
             if not is_decimal and not ch.isalnum() and (ch in PUNCT or ch in QUOTES):
-                if self.predict and out in '，、：；':
+                if isinstance(self.predict,Bridge) and not self.predict.ready.is_set():
+                    self._need_ready_prefetch=True
+                elif self.predict and out in '，、：；':
                     payload={'context':self.context} if isinstance(self.predict,Bridge) else self.context
                     self.pending=self.predict.submit(payload)
                     if self.pending is not None: self.refresh_key=k
+                    elif isinstance(self.predict,Bridge): self._need_ready_prefetch=True
                 else:
                     self._start_prefetch(self.context,self._ctx_ver)
         return True
@@ -869,6 +897,7 @@ class SuixieTextService(TextService):
                 recent=now-self.last_commit<CONTEXT_TIMEOUT
                 context=self.context if recent else ''
                 if recent and not self.initials:
+                    self._maybe_recover_prefetch()
                     self._poll_prefetch()
                 stage1_items=None
                 if len(code)==1 and recent and self.initials:
@@ -958,7 +987,11 @@ class SuixieTextService(TextService):
                 self.last_commit=now
                 self._ctx_ver+=1
                 self._prefetch=None
-                payload={'context':self.context} if isinstance(self.predict,Bridge) else self.context
-                self.pending=self.predict.submit(payload)
-                if self.pending is not None: self.refresh_key=k
+                if isinstance(self.predict,Bridge) and not self.predict.ready.is_set():
+                    self._need_ready_prefetch=True
+                else:
+                    payload={'context':self.context} if isinstance(self.predict,Bridge) else self.context
+                    self.pending=self.predict.submit(payload)
+                    if self.pending is not None: self.refresh_key=k
+                    elif isinstance(self.predict,Bridge): self._need_ready_prefetch=True
         return True

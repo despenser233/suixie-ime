@@ -129,6 +129,8 @@ class Bridge:
             self._fail_pending()
 
     def submit(self,text):
+        if getattr(self, '_closed', True) or not hasattr(self, '_cv') or not self.ready.is_set():
+            return None
         result=queue.Queue(maxsize=1)
         stale_q = None
         stale_bg = None

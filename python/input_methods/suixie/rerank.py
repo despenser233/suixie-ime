@@ -2,8 +2,12 @@
 from collections import OrderedDict
 from functools import lru_cache
 from itertools import product
+import json
 import math
+import os
 from pathlib import Path
+import tempfile
+import threading
 import time
 from . import en_dict
 
@@ -201,11 +205,91 @@ class PersonalMemory:
         return freq_score, best_recency
 
 
+_CHAR_PINYIN_CACHE_VERSION = 1
+_CHAR_PINYIN_CACHE_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _char_pinyin_cache_path():
+    env_dir = os.environ.get('SUIXIE_CACHE_DIR')
+    if env_dir:
+        base = Path(env_dir)
+    else:
+        local_app = os.environ.get('LOCALAPPDATA')
+        base = (Path(local_app) if local_app else Path(tempfile.gettempdir())) / 'SuixieIME' / 'cache'
+    return base / f'char_pinyins_v{_CHAR_PINYIN_CACHE_VERSION}.json'
+
+
+def _load_char_pinyins_cache(dict_path, st):
+    cache_path = _char_pinyin_cache_path()
+    try:
+        cst = cache_path.stat()
+        if cst.st_size <= 0 or cst.st_size > _CHAR_PINYIN_CACHE_MAX_BYTES:
+            return None
+        data = json.loads(cache_path.read_text(encoding='utf8'))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if (data.get('v') != _CHAR_PINYIN_CACHE_VERSION
+            or data.get('dict_path') != str(dict_path)
+            or data.get('dict_size') != st.st_size
+            or data.get('dict_mtime_ns') != st.st_mtime_ns):
+        return None
+    entries = data.get('entries')
+    if not isinstance(entries, dict) or not entries:
+        return None
+    out = {}
+    for k, v in entries.items():
+        if not (isinstance(k, str) and len(k) == 1 and '\u4e00' <= k <= '\u9fff'):
+            return None
+        if not isinstance(v, list) or not v:
+            return None
+        if not all(isinstance(s, str) and s and 'a' <= s[0] <= 'z' for s in v):
+            return None
+        out[k] = tuple(v)
+    return out
+
+
+def _save_char_pinyins_cache(dict_path, st, table):
+    cache_path = _char_pinyin_cache_path()
+    tmp_path = None
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            'v': _CHAR_PINYIN_CACHE_VERSION,
+            'dict_path': str(dict_path),
+            'dict_size': st.st_size,
+            'dict_mtime_ns': st.st_mtime_ns,
+            'entries': {k: list(v) for k, v in table.items()},
+        }
+        tmp_path = cache_path.parent / f'.{cache_path.name}.{os.getpid()}.{threading.get_ident()}.tmp'
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, separators=(',', ':')), encoding='utf8')
+        os.replace(tmp_path, cache_path)
+        tmp_path = None
+    except OSError:
+        pass
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 @lru_cache(maxsize=1)
 def _char_pinyins():
-    """Load single-character pinyin readings from the bundled Rime dictionary."""
-    table = {}
+    """Load single-character pinyin readings from the bundled Rime dictionary (with validated cache)."""
     dict_path = Path(__file__).resolve().parent / 'rime_core' / 'data' / 'pinyin_simp.dict.yaml'
+    st = None
+    if dict_path.exists():
+        try:
+            st = dict_path.stat()
+            cached = _load_char_pinyins_cache(dict_path, st)
+            if cached is not None:
+                return cached
+        except OSError:
+            st = None
+    table = {}
     if dict_path.exists():
         with dict_path.open(encoding='utf8') as f:
             for line in f:
@@ -219,7 +303,10 @@ def _char_pinyins():
                     entries = table.setdefault(key, [])
                     if syl not in entries:
                         entries.append(syl)
-    return {k: tuple(v) for k, v in table.items()}
+    result = {k: tuple(v) for k, v in table.items()}
+    if st is not None and result:
+        _save_char_pinyins_cache(dict_path, st, result)
+    return result
 
 
 @lru_cache(maxsize=4096)
