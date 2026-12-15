@@ -639,9 +639,12 @@ def rerank(items, rime_page, code='', syllable=False, count=5, context='',
             return list(rime_page)[:count] if rime_page else []
 
     english = bool(filtered_ai) and all(it[0].lstrip().isascii() for it in filtered_ai)
-    # Preserve an unambiguous English prefix without dropping Chinese
-    # syllables such as de/wo even if the caller omitted the syllable flag.
-    english_only = english and not is_syllable and norm_code not in ('de', 'wo')
+    # Never drop a non-empty Chinese Rime page merely because AI returned ASCII-only
+    # candidates; require empty Rime page, genuine English context, or unsegmented ASCII.
+    english_only = (
+        english and not is_syllable and norm_code not in ('de', 'wo')
+        and (not rime_page or eng_ctx or (len(norm_code) >= 2 and unsegmented))
+    )
 
     ai_conf = None
     if dynamic_on and filtered_ai and rime_page and not english_only:
@@ -747,7 +750,7 @@ def rerank(items, rime_page, code='', syllable=False, count=5, context='',
             if single_prior > ai_norm:
                 ai_norm = single_prior
                 used_single_prior = True
-            ai_scale = 0.30 if (is_syllable and rime_page and w.lstrip().isascii() and ai_prob < 0.20 and not eng_boost) else 1.0
+            ai_scale = 0.30 if ((is_syllable or len(norm_code) == 1) and rime_page and w.lstrip().isascii() and ai_prob < 0.20 and not eng_boost) else 1.0
             score += w_ai * ai_scale * ai_norm
         elif single_prior > 0.0:
             used_single_prior = True
