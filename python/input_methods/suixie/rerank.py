@@ -739,17 +739,19 @@ def rerank(items, rime_page, code='', syllable=False, count=5, context='',
         score = (w_py * _pinyin_match(w, code, rime_rank, is_syllable, ai_prob is not None)
                  + w_len * _length_score(w, code, is_syllable))
         used_single_prior = False
+        single_prior = 0.0
+        if single_defaults and w.lstrip() in single_defaults:
+            single_prior = (0.79 if w.lstrip() == '的' else 0.66) if w.lstrip() == single_defaults[0] else 0.62
         if ai_prob is not None:
             ai_norm = max(0.20, min(1.0, 1.0 + math.log10(max(1e-5, ai_prob)) / 5.0))
+            if single_prior > ai_norm:
+                ai_norm = single_prior
+                used_single_prior = True
             ai_scale = 0.30 if (is_syllable and rime_page and w.lstrip().isascii() and ai_prob < 0.20 and not eng_boost) else 1.0
             score += w_ai * ai_scale * ai_norm
-        elif single_defaults and w.lstrip() in single_defaults:
+        elif single_prior > 0.0:
             used_single_prior = True
-            # Modest static prior for single-initial fallbacks; personal hits easily reorder primary vs secondary.
-            if w.lstrip() == single_defaults[0]:
-                score += w_ai * (0.79 if w.lstrip() == '的' else 0.66)
-            else:
-                score += w_ai * 0.62
+            score += w_ai * single_prior
         if eng_boost and w.lstrip().isascii():
             wl = w.lstrip().lower()
             if wl == norm_code:
@@ -763,7 +765,7 @@ def rerank(items, rime_page, code='', syllable=False, count=5, context='',
             pers_s, rec_s = memory.score(code, w, context, now)
             if pers_s > 0.0:
                 score += w_pers * pers_s + w_rec * rec_s
-                if (rime_rank is None or used_single_prior) and ai_prob is None:
+                if rime_rank is None and ai_prob is None:
                     # Recalled personal candidate (from page 2+): give moderate frequency boost so repeated hits surface on page 1.
                     score += 0.14 * pers_s
                 if context and len(context) >= 2:
