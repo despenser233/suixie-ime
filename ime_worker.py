@@ -118,20 +118,26 @@ class WorkerSession:
                 code = request['spelling']
                 count = request.get('count', self.opts['count'])
                 reply = self.index.spelling(code, *distribution, count, request.get('mode', 2))
-                if len(code) >= 2 and code.isascii() and code.isalpha():
-                    seen = {w for w, _ in reply}
+                if 'learning' in request:
+                    learning_on = bool(request['learning'])
+                elif read_opts is not None:
+                    learning_on = bool(read_opts().get('learning', 0))
+                else:
+                    learning_on = bool(self.opts.get('learning', 0))
+                if learning_on and len(code) >= 2 and code.isascii() and code.isalpha():
+                    seen = {w.lstrip().lower() for w, _ in reply}
                     mode = request.get('mode', 2)
                     phrase_matches = getattr(self.index, 'phrase_matches', None)
                     extra = [
                         (w, min(0.5, 0.05 + hits * 0.02))
                         for w, hits in sorted(completions.phrases().items(), key=lambda x: -x[1])
-                        if w not in seen and (
+                        if w.lstrip().lower() not in seen and (
                             (w.isascii() and w.isalpha() and w.lower().startswith(code))
                             or (phrase_matches is not None and phrase_matches(w, code, mode))
                         )
                     ]
                     if extra:
-                        reply = (extra + reply)[:count]
+                        reply = sorted(list(reply) + extra, key=lambda x: -x[1])[:count]
                 if request.get('mixed'):
                     reply = dict(items=reply, syllable=request['spelling'] in self.index.syllables)
             return reply

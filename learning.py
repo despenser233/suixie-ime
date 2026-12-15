@@ -37,7 +37,6 @@ def read():
     return ''
 
 def capture(text):
-    completions.learn_phrases(text)
     lines=clean(text)
     if not lines: return '没有合适样本，请检查长度或敏感信息'
     old=clean(read())

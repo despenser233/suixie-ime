@@ -549,6 +549,8 @@ class Window(QWidget):
                     learning.habits.CODE_FILE.unlink(missing_ok=True)
                     learning.habits.LEGACY_CODE_FILE.unlink(missing_ok=True)
                     learning.en_dict.USER_DICT_FILE.unlink(missing_ok=True)
+                    learning.completions.FILE.unlink(missing_ok=True)
+                    learning.completions.CANDIDATES_FILE.unlink(missing_ok=True)
                     learning.associations.FILE.unlink(missing_ok=True)
                     learning.DATA.unlink(missing_ok=True)
                     learning.LEGACY_DATA.unlink(missing_ok=True)
