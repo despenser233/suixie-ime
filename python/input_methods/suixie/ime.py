@@ -27,7 +27,7 @@ MT_BG_CANDIDATES=4
 class _CoalescedWriter:
     """Base background coalescing writer with generation guard against stale flushes."""
 
-    def __init__(self):
+    def __init__(self,before_flush=None):
         self._lock=threading.Lock()
         self._cv=threading.Condition(self._lock)
         self._pending={}
@@ -36,6 +36,7 @@ class _CoalescedWriter:
         self._closed=False
         self._written=set()
         self._thread=None
+        self._before_flush=before_flush
 
     def _target(self):
         raise NotImplementedError
@@ -58,6 +59,8 @@ class _CoalescedWriter:
             return str(path) in self._written
 
     def flush(self,timeout=2.0):
+        if self._before_flush is not None:
+            self._before_flush()
         deadline=time.monotonic()+timeout
         with self._lock:
             while (self._pending or self._busy) and time.monotonic()<deadline:
@@ -233,8 +236,8 @@ class SuixieTextService(TextService):
         self._habits_present=habits.active_file().exists()
         self._code_prefs_present=habits.active_code_file().exists()
         self._habits_restored=False
-        self._habits=_HabitsWriter()
-        self._code_prefs=_CodePrefsWriter()
+        self._habits=_HabitsWriter(before_flush=self._flush_pending_disk_commit)
+        self._code_prefs=_CodePrefsWriter(before_flush=self._flush_pending_disk_commit)
         self._restore_lock=threading.Lock()
         self._restore_gen=0
         self._restore_pending=None
@@ -250,6 +253,19 @@ class SuixieTextService(TextService):
         self._prefetch=None
         self._need_ready_prefetch=False
         self._last_commit_op=None
+        self._pending_disk_commit=None
+
+    def _flush_pending_disk_commit(self):
+        op=self._pending_disk_commit
+        self._pending_disk_commit=None
+        if op is None or not self.options.get('learning',0):
+            return
+        code,word,hits=op['code'],op['word'],op['hits']
+        key_word=word.lstrip()
+        if code and key_word and all('\u4e00'<=c<='\u9fff' for c in key_word) and hits>=2:
+            self._code_prefs.enqueue(code,key_word,hits)
+        self._habits.enqueue(word)
+        self._learn_committed(word)
 
     def _ensure_worker(self):
         global _worker
@@ -414,6 +430,8 @@ class SuixieTextService(TextService):
         h_present,h_cleared=self._was_cleared(habits.FILE,self._habits_present,self._habits,habits.LEGACY_FILE)
         c_present,c_cleared=self._was_cleared(habits.CODE_FILE,self._code_prefs_present,self._code_prefs,habits.LEGACY_CODE_FILE)
         if h_cleared or c_cleared:
+            self._pending_disk_commit=None
+            self._last_commit_op=None
             self._habits.invalidate()
             self._code_prefs.invalidate()
             self._invalidate_restore()
@@ -479,6 +497,8 @@ class SuixieTextService(TextService):
             return
         opt=self.options.get
         if prev_learning and not opt('learning',0):
+            self._pending_disk_commit=None
+            self._last_commit_op=None
             self._habits.invalidate()
             self._code_prefs.invalidate()
             self._invalidate_restore()
@@ -677,6 +697,7 @@ class SuixieTextService(TextService):
         self._invalidate_restore()
         self.quote_state.clear()
         self.after_number=False
+        self._flush_pending_disk_commit()
         self._last_commit_op=None
         self.flush_sentence(use_uia=False)
         self._habits.close()
@@ -692,6 +713,7 @@ class SuixieTextService(TextService):
         if forced:
             self.quote_state.clear()
             self.after_number=False
+            self._flush_pending_disk_commit()
             self._last_commit_op=None
             self.flush_sentence()
             self.clear()
@@ -716,6 +738,7 @@ class SuixieTextService(TextService):
                     self.after_number=ch.isdigit()
                     self.context=''
                     self._need_ready_prefetch=False
+                    self._flush_pending_disk_commit()
                     self._last_commit_op=None
                     self.append_sentence(ch)
                     return False
@@ -728,10 +751,12 @@ class SuixieTextService(TextService):
             if 49<=k<49+len(self.words): return True
         if not self.code:
             if k==VK_RETURN and not modified:
+                self._flush_pending_disk_commit()
                 self._last_commit_op=None
                 self.flush_sentence()
                 self.context=''
             elif k==VK_SPACE and not modified:
+                self._flush_pending_disk_commit()
                 self._last_commit_op=None
                 self.append_sentence(' ')
                 if self.context and time.monotonic()-self.last_commit<CONTEXT_TIMEOUT:
@@ -753,8 +778,10 @@ class SuixieTextService(TextService):
                         if op['remaining']==0:
                             op['undone']=True
                     else:
+                        self._flush_pending_disk_commit()
                         self._last_commit_op=None
             elif 65<=k<=90 and (e.isKeyDown(VK_SHIFT) or e.isKeyToggled(VK_CAPITAL)) and not any(e.isKeyDown(v) for v in (VK_CONTROL,VK_MENU,91,92)):
+                self._flush_pending_disk_commit()
                 self._last_commit_op=None
                 upper=bool(e.isKeyDown(VK_SHIFT))^bool(e.isKeyToggled(VK_CAPITAL))
                 letter=chr(k) if upper else chr(k+32)
@@ -765,6 +792,7 @@ class SuixieTextService(TextService):
                     self.context=(prefix+letter)[-self.options.get('context',128):]
                     self.last_commit=now
             elif k not in (VK_SHIFT,0xa0,0xa1,VK_CAPITAL):
+                self._flush_pending_disk_commit()
                 self._last_commit_op=None
                 ctrl_down=bool(e.isKeyDown(VK_CONTROL))
                 shift_down=bool(e.isKeyDown(VK_SHIFT))
@@ -842,6 +870,7 @@ class SuixieTextService(TextService):
         now=time.monotonic()
         prefix=self.context if now-self.last_commit<CONTEXT_TIMEOUT else ''
         self.clear()
+        self._flush_pending_disk_commit()
         self._last_commit_op=None
         self.after_number=ch.isdigit()
         self.setCommitString(text+out)
@@ -1013,21 +1042,25 @@ class SuixieTextService(TextService):
             self.append_sentence(word)
             if chosen and self.options.get('learning',0):
                 op=self._last_commit_op
-                if op is not None and op['undone'] and commit_code and op['code']==commit_code and word!=op['word']:
+                is_undo=bool(op is not None and op['undone'] and commit_code and op['code']==commit_code and word!=op['word'])
+                if is_undo:
+                    # Drop staged disk write for the accidental pick and undo its in-memory boosts.
+                    self._pending_disk_commit=None
                     self.memory.unrecord(op['code'],op['word'],op['prefix'])
+                else:
+                    self._flush_pending_disk_commit()
                 self.memory.record(commit_code,word,prefix,now)
                 self._last_commit_op=({'code':commit_code,'word':word,'prefix':prefix,'remaining':len(word),'undone':False}
                                       if commit_code and word else None)
                 key_word=word.lstrip()
-                if commit_code and key_word and all('\u4e00'<=c<='\u9fff' for c in key_word):
-                    rec=self.memory.entries.get((commit_code,key_word))
-                    if rec is not None and rec[0]>=2:
-                        self._code_prefs.enqueue(commit_code,key_word,rec[0])
-                self._habits.enqueue(word)
+                rec=self.memory.entries.get((commit_code,key_word)) if (commit_code and key_word) else None
+                hits=rec[0] if rec is not None else 0
+                self._pending_disk_commit={'code':commit_code,'word':word,'hits':hits}
             else:
+                self._flush_pending_disk_commit()
                 self._last_commit_op=None
-            if self.options.get('learning',0):
-                self._learn_committed(word)
+                if self.options.get('learning',0):
+                    self._learn_committed(word)
             if self.predict and not raw and self.options.get('ai',1):
                 self.context=(prefix+word)[-self.options.get('context',128):]
                 self.last_commit=now

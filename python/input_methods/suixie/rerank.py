@@ -33,18 +33,20 @@ SINGLE_INITIAL_CHAR = {k: v[0] for k, v in SINGLE_INITIAL_CHARS.items()}
 class PersonalMemory:
     """Bounded in-memory frequency + recency + short-context table. Zero disk I/O on key path."""
 
-    def __init__(self, max_entries=2048, max_ctx=1024, tau=300.0):
+    def __init__(self, max_entries=2048, max_ctx=3072, tau=300.0):
         self.max_entries = max_entries
         self.max_ctx = max_ctx
         self.tau = tau
         self.entries = OrderedDict()   # (code, word) -> [hits, last_ts]
         self.ctx_entries = OrderedDict()  # (ctx_tail, code, word) -> [hits, last_ts]
+        self.word_contexts = {}        # (code, word) -> {2-char tail or '': hits}
         self.by_code = {}              # code -> set(word)
         self.abbrev_words = {}         # 2-4 char pure-initial abbrev -> set(word)
 
     def clear(self):
         self.entries.clear()
         self.ctx_entries.clear()
+        self.word_contexts.clear()
         self.by_code.clear()
         self.abbrev_words.clear()
 
@@ -54,6 +56,7 @@ class PersonalMemory:
 
     def _drop_from_indexes(self, old_key):
         if old_key[0]:
+            self.word_contexts.pop(old_key, None)
             bucket = self.by_code.get(old_key[0])
             if bucket is not None:
                 bucket.discard(old_key[1])
@@ -174,6 +177,10 @@ class PersonalMemory:
         key_word = word.lstrip()
         if code:
             self._bump(self.entries, (code, key_word), self.max_entries, now)
+            tail_key = context[-2:] if (context and len(context) >= 2) else ''
+            ctxs = self.word_contexts.setdefault((code, key_word), {})
+            if tail_key in ctxs or len(ctxs) < 4:
+                ctxs[tail_key] = ctxs.get(tail_key, 0) + 1
         if 2 <= len(key_word) <= 4 and all('\u4e00' <= c <= '\u9fff' for c in key_word):
             self._bump(self.entries, ('', key_word), self.max_entries, now)
             self._index_abbrevs(key_word)
@@ -190,6 +197,16 @@ class PersonalMemory:
         key_word = word.lstrip()
         if code:
             self._unbump(self.entries, (code, key_word))
+            ctxs = self.word_contexts.get((code, key_word))
+            if ctxs is not None:
+                tail_key = context[-2:] if (context and len(context) >= 2) else ''
+                if tail_key in ctxs:
+                    if ctxs[tail_key] <= 1:
+                        del ctxs[tail_key]
+                    else:
+                        ctxs[tail_key] -= 1
+                if not ctxs:
+                    self.word_contexts.pop((code, key_word), None)
         if 2 <= len(key_word) <= 4 and all('\u4e00' <= c <= '\u9fff' for c in key_word):
             self._unbump(self.entries, ('', key_word))
         if context and len(context) >= 2:
@@ -245,6 +262,12 @@ class PersonalMemory:
         base_freq = min(1.0, math.log1p(hits) / math.log1p(12.0))
         ctx_scale = 1.0 if ctx_len >= 4 else 0.80
         ctx_freq = min(1.0, (math.log1p(ctx_hits) / math.log1p(3.0)) * ctx_scale)
+        # Prevent single-context corrections from spilling over into unseen different contexts.
+        if context and len(context) >= 2 and ctx_hits <= 0.0 and code:
+            ctxs = self.word_contexts.get((code, key_word))
+            if ctxs and len(ctxs) == 1 and '' not in ctxs:
+                base_freq *= 0.30
+                best_recency *= 0.15
         # Context-matched selection dominates global frequency; fallback cleanly to code/global freq.
         freq_score = min(1.0, max(0.70 * base_freq, 0.35 * base_freq + 0.85 * ctx_freq))
         return freq_score, best_recency
