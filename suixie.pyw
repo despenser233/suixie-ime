@@ -366,6 +366,8 @@ class Window(QWidget):
         self.trainButton=button('样本与微调',self.learning_dialog,'primary')
         row(box,self.progress,None,self.manualTrainButton,self.trainButton)
         box.addWidget(label(f'新增样本满 {learning.THRESHOLD} 字时自动训练。请保持设置中心在托盘运行。','caption'))
+        box=card(v,'词库导入')
+        row(box,label('自动提取本机微软拼音的个人自学习词条（人名、专名与高频词），仅保存在本机。','caption'),None,button('导入微软拼音词库',self.import_ms_pinyin_dict,'outline'))
         box=card(v,'隐私与存储')
         box.addWidget(label('训练样本以明文保存在本机。可在「样本与微调」查看或清除。','muted'))
         box.addWidget(label('模型文件保存在本机，未加密。','caption'))
@@ -452,6 +454,39 @@ class Window(QWidget):
             QMessageBox.information(self,'样本不足','至少需要 8 条有效句子样本。')
             return
         self.begin_training(False)
+
+    def import_ms_pinyin_dict(self):
+        import import_mspinyin
+        ih=import_mspinyin.default_ih_path()
+        extra_txt=[]
+        if ih is None:
+            picked,_=QFileDialog.getOpenFileName(self,'选择微软拼音词库或词表文件','','词库文件 (ChsPinyinIH.dat *.txt);;所有文件 (*)')
+            if not picked: return
+            if picked.lower().endswith('.txt'): extra_txt=[picked]
+            else: ih=Path(picked)
+        try:
+            preview=import_mspinyin.import_ms_pinyin(ih_path=ih,text_paths=extra_txt,dry_run=True)
+        except (OSError,ValueError) as exc:
+            QMessageBox.warning(self,'无法解析',f'读取微软拼音词库失败：{exc}')
+            return
+        if preview['oov_added']==0 and preview['freq_seeded']==0:
+            QMessageBox.information(self,'无需导入',f"共扫描 {preview['extracted_total']} 条中文词条，均已在当前词库中。")
+            return
+        msg=(f"从微软拼音检测到 {preview['extracted_total']} 条有效中文词条：\n"
+             f"· 新增词库外个人词（人名/专名等）：{preview['oov_added']} 条\n"
+             f"· 预热词库内高频词频：{preview['freq_seeded']} 条\n\n"
+             f"导入后仅保存在本机，确定继续吗？")
+        if QMessageBox.question(self,'导入微软拼音词库',msg)!=QMessageBox.Yes:
+            return
+        try:
+            res=import_mspinyin.import_ms_pinyin(ih_path=ih,text_paths=extra_txt,dry_run=False)
+        except (OSError,ValueError) as exc:
+            QMessageBox.warning(self,'导入失败',f'写入词库失败：{exc}')
+            return
+        QMessageBox.information(self,'导入完成',
+            f"已导入 {res['oov_added']} 条词库外个人词并预热 {res['freq_seeded']} 条高频词。\n"
+            f"新词保存在：{res['custom_phrase_path']}\n"
+            f"（新词将在下次重启输入法后生效）")
 
     def begin_training(self,automatic):
         self.auto_training=automatic
@@ -558,6 +593,7 @@ class Window(QWidget):
                     if p_ime not in sys.path: sys.path.insert(0,p_ime)
                     from input_methods.suixie import rime_engine
                     rime_engine.request_reset_userdb()
+                    (rime_engine.default_user_dir()/'custom_phrase.txt').unlink(missing_ok=True)
                     for m in (0,2):
                         p=learning.model_for(m)
                         p.with_suffix('.staged').unlink(missing_ok=True)
