@@ -1,0 +1,320 @@
+"""Paired experiments and chronological replay for context-scoped preferences and undo-correction."""
+import statistics
+import time
+import unittest
+
+import _paths
+_paths.setup()
+from input_methods.suixie import ime as ime_mod, rerank
+
+
+class _KeyEvent:
+    def __init__(self, key_code, char_code=0, shift=False, ctrl=False, alt=False, caps=False):
+        self.keyCode = key_code
+        self.charCode = char_code
+        self._down = set()
+        if shift:
+            self._down.add(ime_mod.VK_SHIFT)
+        if ctrl:
+            self._down.add(ime_mod.VK_CONTROL)
+        if alt:
+            self._down.add(ime_mod.VK_MENU)
+        self._caps = caps
+
+    def isKeyDown(self, vk):
+        return vk in self._down
+
+    def isKeyToggled(self, vk):
+        return self._caps if vk == ime_mod.VK_CAPITAL else False
+
+
+class _StubRime:
+    def __init__(self):
+        self.buf = ''
+
+    def step(self, sym, mode=2, count=5, learning=True):
+        if sym == 'clear':
+            self.buf = ''
+            return '', '', []
+        if sym == 0xff08:
+            self.buf = self.buf[:-1]
+            return '', self.buf, (['明显', '模型', '冒险'] if self.buf else [])
+        if 49 <= sym <= 56:
+            page = {'mx': ['明显', '模型', '冒险'], 'qt': ['其他', '前提']}.get(self.buf, ['词'])
+            idx = min(sym - 49, len(page) - 1)
+            word = page[idx]
+            self.buf = ''
+            return word, '', []
+        if 97 <= sym <= 122:
+            self.buf += chr(sym)
+            table = {
+                'm': ('m', ['吗', '没']),
+                'mx': ('m x', ['明显', '模型', '冒险']),
+                'q': ('q', ['去', '请']),
+                'qt': ('q t', ['其他', '前提']),
+            }
+            pre, words = table.get(self.buf, (self.buf, ['词']))
+            return '', pre, words
+        return '', self.buf, []
+
+    def close(self):
+        pass
+
+
+AMBIGUOUS_PAIRS = [
+    ('mx', ['明显', '模型', '冒险', '梦想', '明星'],
+     ('我觉得人工智能', '现在人工智能', '模型'),
+     ('其实这个问题很', '感觉这个问题很', '明显')),
+    ('sj', ['时间', '数据', '设计', '世界', '手机'],
+     ('先把底层数据库', '需要排查数据库', '数据'),
+     ('今天安排的时间', '最近抽出的时间', '时间')),
+    ('js', ['结束', '技术', '介绍', '计算', '角色'],
+     ('研究前沿的开发', '不断打磨的开发', '技术'),
+     ('整场比赛快要', '这场会议快要', '结束')),
+    ('gj', ['工具', '关键', '感觉', '国家', '改进'],
+     ('找出定位最核心', '抓住问题最核心', '关键'),
+     ('装好常用的效率', '换个顺手的效率', '工具')),
+    ('xx', ['消息', '学习', '信息', '谢谢', '详细'],
+     ('深度强化神经', '继续研究神经', '学习'),
+     ('刚刚收到你的', '马上回复你的', '消息')),
+    ('cl', ['材料', '策略', '处理', '成立', '车辆'],
+     ('调整排序核心', '重新优化核心', '策略'),
+     ('采购实验室用', '新建实验室用', '材料')),
+    ('jc', ['基础', '检查', '进程', '坚持', '集成'],
+     ('提交前做单元测试', '上线前跑单元测试', '检查'),
+     ('先把算法打牢', '一定要先打牢', '基础')),
+    ('fg', ['风格', '分工', '覆盖', '返工', '风光'],
+     ('明确团队内部', '讨论团队内部', '分工'),
+     ('统一设置界面', '调整一下界面', '风格')),
+]
+
+
+class _LegacySingleSuffixMemory(rerank.PersonalMemory):
+    """Baseline reproducing old behavior: only stores longest 6-char suffix, no unrecord."""
+
+    def record(self, code, word, context='', now=None):
+        if not word:
+            return
+        now = time.monotonic() if now is None else now
+        code = (code or '').lower()
+        key_word = word.lstrip()
+        if code:
+            self._bump(self.entries, (code, key_word), self.max_entries, now)
+        if 2 <= len(key_word) <= 4 and all('\u4e00' <= c <= '\u9fff' for c in key_word):
+            self._bump(self.entries, ('', key_word), self.max_entries, now)
+            self._index_abbrevs(key_word)
+        if context and len(context) >= 2:
+            for n in (6, 4, 2):
+                if len(context) >= n:
+                    self._bump(self.ctx_entries, (context[-n:], code, key_word), self.max_ctx, now)
+                    break
+
+    def unrecord(self, code, word, context=''):
+        pass
+
+
+def _top_word(code, page, ctx, mem, now):
+    out = rerank.rerank([], page, code=code, syllable=False, count=5,
+                        context=ctx, memory=mem, learning_on=True, dynamic=True, now=now)
+    return out[0] if out else '', out
+
+
+class TestContextScopedAndUndoCorrection(unittest.TestCase):
+    def test_same_code_different_contexts_with_changed_prefix(self):
+        old_mem = _LegacySingleSuffixMemory()
+        new_mem = rerank.PersonalMemory()
+        t = 1000.0
+        old_hits = 0
+        new_hits = 0
+        new_degraded = 0
+        total = 0
+
+        for code, page, (ctx_a1, ctx_a2, word_a), (ctx_b1, ctx_b2, word_b) in AMBIGUOUS_PAIRS:
+            # Train 1 selection in context A and 1 in context B.
+            for mem in (old_mem, new_mem):
+                mem.record(code, word_a, ctx_a1, now=t)
+                mem.record(code, word_b, ctx_b1, now=t + 1.0)
+            t += 10.0
+
+            # Test on new prefix sharing only 4-char/2-char tail.
+            for ctx_test, expected in ((ctx_a2, word_a), (ctx_b2, word_b)):
+                total += 1
+                o_top, _ = _top_word(code, page, ctx_test, old_mem, t)
+                n_top, _ = _top_word(code, page, ctx_test, new_mem, t)
+                if o_top == expected:
+                    old_hits += 1
+                if n_top == expected:
+                    new_hits += 1
+                elif o_top == expected:
+                    new_degraded += 1
+
+        self.assertGreater(new_hits, old_hits)
+        self.assertEqual(new_degraded, 0)
+        self.assertEqual(new_hits, total)
+
+    def test_ime_full_backspace_undo_and_reselect_promotes_corrected_word(self):
+        svc = ime_mod.SuixieTextService(object())
+        svc.options = {'ai': 0, 'mode': 2, 'count': 5, 'learning': 1, 'context': 128, 'rerank': 1, 'sentences': 0}
+        svc._habits_restored = True
+        svc.keyboardOpen = True
+        svc.rime = _StubRime()
+        svc.committed = []
+        svc.setCommitString = lambda s: svc.committed.append(s)
+        svc.setCompositionString = lambda s: None
+        svc.setCompositionCursor = lambda i: None
+        svc.setCandidateList = lambda xs: None
+        svc.setCandidateCursor = lambda i: None
+        svc.setShowCandidates = lambda b: None
+        svc.customizeUI = lambda **kw: None
+        svc.setSelKeys = lambda s: None
+        svc._habits.enqueue = lambda w: None
+        svc._code_prefs.enqueue = lambda c, w, h: None
+        svc._learn_committed = lambda w: None
+
+        # Set context to "我觉得人工智能", type mx and accidentally accept #1 ("明显").
+        svc.context = '我觉得人工智能'
+        svc.last_commit = time.monotonic()
+        svc.onKeyDown(_KeyEvent(ord('M'), ord('m')))
+        svc.onKeyDown(_KeyEvent(ord('X'), ord('x')))
+        svc.onKeyDown(_KeyEvent(ord('1'), ord('1')))
+        self.assertEqual(svc.committed[-1], '明显')
+        self.assertIn(('mx', '明显'), svc.memory.entries)
+
+        # Backspace twice to fully delete "明显" (in non-composing state).
+        for _ in range(2):
+            svc.filterKeyDown(_KeyEvent(ime_mod.VK_BACK))
+
+        # Retype mx and choose #2 ("模型").
+        svc.onKeyDown(_KeyEvent(ord('M'), ord('m')))
+        svc.onKeyDown(_KeyEvent(ord('X'), ord('x')))
+        svc.onKeyDown(_KeyEvent(ord('2'), ord('2')))
+        self.assertEqual(svc.committed[-1], '模型')
+
+        # Accidental "明显" boost must be undone; "模型" must rank #1 for "现在人工智能" + mx.
+        self.assertNotIn(('mx', '明显'), svc.memory.entries)
+        top, _ = _top_word('mx', ['明显', '模型', '冒险'], '现在人工智能', svc.memory, time.monotonic())
+        self.assertEqual(top, '模型')
+
+    def test_extra_backspace_or_different_code_or_focus_loss_does_not_penalize(self):
+        def _make_svc():
+            svc = ime_mod.SuixieTextService(object())
+            svc.options = {'ai': 0, 'mode': 2, 'count': 5, 'learning': 1, 'context': 128, 'rerank': 1, 'sentences': 0}
+            svc.rime = _StubRime()
+            svc.setCommitString = lambda s: None
+            svc.setCompositionString = lambda s: None
+            svc.setCompositionCursor = lambda i: None
+            svc.setCandidateList = lambda xs: None
+            svc.setCandidateCursor = lambda i: None
+            svc.setShowCandidates = lambda b: None
+            svc.customizeUI = lambda **kw: None
+            svc.setSelKeys = lambda s: None
+            svc._habits.enqueue = lambda w: None
+            svc._code_prefs.enqueue = lambda c, w, h: None
+            svc._learn_committed = lambda w: None
+            svc.context = '这个问题很'
+            svc.last_commit = time.monotonic()
+            svc.onKeyDown(_KeyEvent(ord('M'), ord('m')))
+            svc.onKeyDown(_KeyEvent(ord('X'), ord('x')))
+            svc.onKeyDown(_KeyEvent(ord('1'), ord('1')))
+            return svc
+
+        # Case 1: over-backspace (3 backspaces for 2-char word) -> no undo.
+        s1 = _make_svc()
+        for _ in range(3):
+            s1.filterKeyDown(_KeyEvent(ime_mod.VK_BACK))
+        s1.onKeyDown(_KeyEvent(ord('M'), ord('m')))
+        s1.onKeyDown(_KeyEvent(ord('X'), ord('x')))
+        s1.onKeyDown(_KeyEvent(ord('2'), ord('2')))
+        self.assertIn(('mx', '明显'), s1.memory.entries)
+
+        # Case 2: backspace 2 chars then type different code 'qt' -> no undo.
+        s2 = _make_svc()
+        for _ in range(2):
+            s2.filterKeyDown(_KeyEvent(ime_mod.VK_BACK))
+        s2.onKeyDown(_KeyEvent(ord('Q'), ord('q')))
+        s2.onKeyDown(_KeyEvent(ord('T'), ord('t')))
+        s2.onKeyDown(_KeyEvent(ord('1'), ord('1')))
+        self.assertIn(('mx', '明显'), s2.memory.entries)
+
+        # Case 3: focus loss clears pending undo state.
+        s3 = _make_svc()
+        for _ in range(2):
+            s3.filterKeyDown(_KeyEvent(ime_mod.VK_BACK))
+        s3.onDeactivate()
+        self.assertIsNone(s3._last_commit_op)
+
+    def test_chronological_replay_metrics(self):
+        # 3-way ablation: baseline vs multi-suffix context vs multi-suffix + undo correction.
+        def run_mode(mode):
+            mem = _LegacySingleSuffixMemory() if mode == 'baseline' else rerank.PersonalMemory()
+            t = 2000.0
+            top1 = 0
+            top5 = 0
+            after_corr_top1 = 0
+            after_corr_total = 0
+            extra_keys = 0
+            chars = 0
+            latencies_ms = []
+            per_step_ok = []
+
+            # Pass 1: user encounters each context A (accidental #1 commit -> backspace undo -> select word_a)
+            # and context B (select word_b).
+            for code, page, (ctx_a1, ctx_a2, word_a), (ctx_b1, ctx_b2, word_b) in AMBIGUOUS_PAIRS:
+                # Accidental #1 selection in context A, then undo & correct to word_a.
+                wrong = page[0]
+                mem.record(code, wrong, ctx_a1, now=t)
+                if mode == 'ctx_undo':
+                    mem.unrecord(code, wrong, ctx_a1)
+                mem.record(code, word_a, ctx_a1, now=t + 0.5)
+                # Normal selection in context B.
+                mem.record(code, word_b, ctx_b1, now=t + 2.0)
+                t += 15.0
+
+            # Pass 2 & Pass 3: evaluate predict-before-learn on varied prefixes for both contexts.
+            for rnd in range(2):
+                for code, page, (ctx_a1, ctx_a2, word_a), (ctx_b1, ctx_b2, word_b) in AMBIGUOUS_PAIRS:
+                    for ctx_eval, target, was_corrected in ((ctx_a2, word_a, True), (ctx_b2, word_b, False)):
+                        t0 = time.perf_counter()
+                        pred, ranked = _top_word(code, page, ctx_eval, mem, t)
+                        latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+                        hit1 = (pred == target)
+                        per_step_ok.append(hit1)
+                        if hit1:
+                            top1 += 1
+                        else:
+                            extra_keys += 1
+                        if target in ranked:
+                            top5 += 1
+                        if was_corrected:
+                            after_corr_total += 1
+                            if hit1:
+                                after_corr_top1 += 1
+                        chars += len(target)
+                        mem.record(code, target, ctx_eval, now=t + 0.2)
+                        t += 12.0
+
+            p95 = sorted(latencies_ms)[int(0.95 * (len(latencies_ms) - 1))]
+            return {
+                'top1': top1, 'total': len(per_step_ok), 'top5': top5,
+                'corr_top1': after_corr_top1, 'corr_total': after_corr_total,
+                'extra_per_100': extra_keys * 100.0 / chars,
+                'p95_ms': p95, 'ok': per_step_ok,
+            }
+
+        r_base = run_mode('baseline')
+        r_ctx = run_mode('ctx_only')
+        r_undo = run_mode('ctx_undo')
+        degraded = sum(1 for a, b in zip(r_base['ok'], r_undo['ok']) if a and not b)
+        print(
+            f"REPLAY baseline={r_base['top1']}/{r_base['total']} (corr={r_base['corr_top1']}/{r_base['corr_total']}, extra/100={r_base['extra_per_100']:.1f}) | "
+            f"ctx_only={r_ctx['top1']}/{r_ctx['total']} (corr={r_ctx['corr_top1']}/{r_ctx['corr_total']}, extra/100={r_ctx['extra_per_100']:.1f}) | "
+            f"ctx_undo={r_undo['top1']}/{r_undo['total']} (corr={r_undo['corr_top1']}/{r_undo['corr_total']}, extra/100={r_undo['extra_per_100']:.1f}, degraded={degraded}, p95={r_undo['p95_ms']:.4f}ms)"
+        )
+        self.assertGreater(r_undo['top1'], r_base['top1'])
+        self.assertGreater(r_undo['corr_top1'], r_ctx['corr_top1'])
+        self.assertEqual(degraded, 0)
+        self.assertEqual(r_undo['top1'], r_undo['total'])
+
+
+if __name__ == '__main__':
+    unittest.main()
