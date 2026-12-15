@@ -228,7 +228,7 @@ class PersonalMemory:
                     return min(1.0, (math.log1p(float(crec[0])) / math.log1p(3.0)) * ctx_scale)
         return 0.0
 
-    def score(self, code, word, context='', now=None):
+    def score(self, code, word, context='', now=None, use_ctx=True):
         """Return (personal_freq_score, recency_score) both in [0.0, 1.0]."""
         key_word = word.lstrip()
         code = (code or '').lower()
@@ -246,7 +246,7 @@ class PersonalMemory:
         if grec is not None and grec[1] is not None:
             best_recency = max(best_recency, 0.5 * math.exp(-max(0.0, now - grec[1]) / self.tau))
         hits = max(code_hits, global_hits)
-        if context and len(context) >= 2:
+        if use_ctx and context and len(context) >= 2:
             # Longest-match-only backoff (6 -> 4 -> 2) so one selection never scores three times.
             for n in (6, 4, 2):
                 if len(context) >= n:
@@ -599,11 +599,35 @@ def is_rime_unsegmented(preedit):
     return False
 
 
+def _ai_confidence_simple(matched_probs):
+    """Simplified 2-feature confidence (top1 prob + top1/top2 gap) for ablation comparison."""
+    if not matched_probs:
+        return 0.0
+    probs = sorted((float(p) for p in matched_probs if p > 0.0), reverse=True)
+    if not probs:
+        return 0.0
+    p1 = probs[0]
+    raw_conf = max(0.0, min(1.0, (math.log10(max(1e-6, p1)) + 4.0) / 3.2))
+    gap = (p1 - probs[1]) / max(p1, 1e-12) if len(probs) >= 2 else 0.75
+    return max(0.0, min(1.0, raw_conf * (0.60 + 0.40 * gap)))
+
+
 def rerank(items, rime_page, code='', syllable=False, count=5, context='',
-           memory=None, learning_on=False, now=None, dynamic=None, preedit=''):
+           memory=None, learning_on=False, now=None, dynamic=None, preedit='',
+           rules=None, stats=None):
     """Merge and rerank Rime page and AI cached items without dropping missing-prob Rime candidates."""
     if not items and not rime_page and len(code or '') < 2:
         return []
+    r_cfg = rules or {}
+    use_low_conf = r_cfg.get('low_conf_fallback', True)
+    use_top5_guard = r_cfg.get('rime_top5_guard', True)
+    use_proper = r_cfg.get('proper_insert', True)
+    use_ctx_bonus = r_cfg.get('ctx_bonus', True)
+    use_ctx_base = r_cfg.get('ctx_base', True)
+    use_simple_conf = r_cfg.get('simple_conf', False)
+    def _bump_stat(k):
+        if stats is not None:
+            stats[k] = stats.get(k, 0) + 1
     dynamic_on = DYNAMIC_ENABLED if dynamic is None else bool(dynamic)
     norm_code = (code or '').lower().replace('ü', 'v').replace('ve', 'ue')
     eng_ctx = en_dict.is_english_context(context)
@@ -617,8 +641,10 @@ def rerank(items, rime_page, code='', syllable=False, count=5, context='',
     if norm_code.isascii() and norm_code.isalpha() and len(norm_code) >= 2:
         if not rime_page or eng_ctx or unsegmented:
             dict_words = en_dict.lookup(norm_code, limit=count, match_case=False, use_user=use_user)
-        if len(norm_code) >= 3 and not is_syllable:
+        if use_proper and len(norm_code) >= 3 and not is_syllable:
             proper_words = en_dict.lookup_proper(norm_code, limit=1, use_user=use_user)
+            if proper_words:
+                _bump_stat('proper_insert')
     eng_boost = eng_ctx or (unsegmented and bool(dict_words))
     recalled = memory.recall(code, min_hits=2, limit=3) if (learning_on and memory is not None and code) else []
     pinned = rime_page[:1] if (not eng_boost and is_syllable and rime_page and len(rime_page[0]) == 1) else []
@@ -653,8 +679,9 @@ def rerank(items, rime_page, code='', syllable=False, count=5, context='',
             it[1] for it in filtered_ai
             if _is_matched_ai(it[0], norm_code, rime_set, is_syllable, bool(rime_page))
         ]
-        ai_conf = _ai_confidence(matched_probs)
-        if ai_conf < LOW_CONFIDENCE_THRESHOLD:
+        ai_conf = _ai_confidence_simple(matched_probs) if use_simple_conf else _ai_confidence(matched_probs)
+        if use_low_conf and ai_conf < LOW_CONFIDENCE_THRESHOLD:
+            _bump_stat('low_conf_fallback')
             # Low-confidence AI falls back to Rime (still honoring personal memory, English context, or proper nouns).
             if not has_mem_hit and not (eng_boost and dict_words) and not proper_words:
                 return list(rime_page)[:count]
@@ -765,15 +792,16 @@ def rerank(items, rime_page, code='', syllable=False, count=5, context='',
             rime_norm = (rime_n - rime_rank) / rime_n
             score += w_rime * rime_norm
         if learning_on and memory is not None:
-            pers_s, rec_s = memory.score(code, w, context, now)
+            pers_s, rec_s = memory.score(code, w, context, now, use_ctx=use_ctx_base)
             if pers_s > 0.0:
                 score += w_pers * pers_s + w_rec * rec_s
                 if rime_rank is None and ai_prob is None:
                     # Recalled personal candidate (from page 2+): give moderate frequency boost so repeated hits surface on page 1.
                     score += 0.14 * pers_s
-                if context and len(context) >= 2:
+                if use_ctx_bonus and context and len(context) >= 2:
                     ctx_s = memory.context_match(code, w, context)
                     if ctx_s > 0.0:
+                        _bump_stat('ctx_bonus')
                         score += 0.14 * ctx_s
         scored.append((-round(score, 9), seq, w, ai_prob))
 
@@ -783,11 +811,12 @@ def rerank(items, rime_page, code='', syllable=False, count=5, context='',
         out.append([w, ai_prob] if ai_prob is not None else w)
         if len(out) >= count:
             break
-    if (2 <= len(norm_code) <= 4 and not is_syllable and not any(c in 'aeiouv' for c in norm_code)
+    if (use_top5_guard and 2 <= len(norm_code) <= 4 and not is_syllable and not any(c in 'aeiouv' for c in norm_code)
             and rime_page and not english_only and count >= 5 and ai_conf is not None and ai_conf < 0.35):
         r0 = rime_page[0].lstrip()
         top5_words = [x[0].lstrip() if isinstance(x, list) else x.lstrip() for x in out[:5]]
         if r0 not in top5_words:
+            _bump_stat('rime_top5_guard')
             r0_entry = next(
                 ([w, ai_prob] if ai_prob is not None else w for _, _, w, ai_prob in scored if w.lstrip() == r0),
                 rime_page[0],
