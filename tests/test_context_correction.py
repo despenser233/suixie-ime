@@ -315,6 +315,74 @@ class TestContextScopedAndUndoCorrection(unittest.TestCase):
         self.assertEqual(degraded, 0)
         self.assertEqual(r_undo['top1'], r_undo['total'])
 
+    def test_unilateral_correction_preserves_unseen_context(self):
+        """Codex long-term regression: 3 corrections under one context must not hijack an unseen context."""
+        mem = rerank.PersonalMemory()
+        page = ['模型', '明显', '面向', '描写', '民心']
+        t = 3000.0
+        for _ in range(3):
+            mem.record('mx', '模型', '这个问题很', now=t)
+            mem.unrecord('mx', '模型', '这个问题很')
+            mem.record('mx', '明显', '这个问题很', now=t + 0.5)
+            t += 10.0
+
+        top_problem, _ = _top_word('mx', page, '你看这个问题很', mem, t)
+        top_ai, _ = _top_word('mx', page, '最近在研究人工智能', mem, t)
+        self.assertEqual(top_problem, '明显')
+        self.assertEqual(top_ai, '模型')
+
+    def test_staged_disk_commit_dropped_on_undo_and_on_learning_off(self):
+        svc = ime_mod.SuixieTextService(object())
+        svc.options = {'ai': 0, 'mode': 2, 'count': 5, 'learning': 1, 'context': 128, 'rerank': 1, 'sentences': 0}
+        svc._habits_restored = True
+        svc.keyboardOpen = True
+        svc.rime = _StubRime()
+        svc.setCommitString = lambda s: None
+        svc.setCompositionString = lambda s: None
+        svc.setCompositionCursor = lambda i: None
+        svc.setCandidateList = lambda xs: None
+        svc.setCandidateCursor = lambda i: None
+        svc.setShowCandidates = lambda b: None
+        svc.customizeUI = lambda **kw: None
+        svc.setSelKeys = lambda s: None
+
+        enqueued_habits = []
+        enqueued_phrases = []
+        svc._habits.enqueue = lambda w: enqueued_habits.append(w)
+        svc._code_prefs.enqueue = lambda c, w, h: None
+        svc._learn_committed = lambda w: enqueued_phrases.append(w)
+
+        svc.context = '我觉得人工智能'
+        svc.last_commit = time.monotonic()
+        # Accidental #1 ("明显") -> staged, NOT yet enqueued to disk.
+        svc.onKeyDown(_KeyEvent(ord('M'), ord('m')))
+        svc.onKeyDown(_KeyEvent(ord('X'), ord('x')))
+        svc.onKeyDown(_KeyEvent(ord('1'), ord('1')))
+        self.assertEqual(enqueued_habits, [])
+        self.assertEqual(enqueued_phrases, [])
+
+        # Full backspace undo + same-code reselect #2 ("模型") -> "明显" is dropped from disk too.
+        for _ in range(2):
+            svc.filterKeyDown(_KeyEvent(ime_mod.VK_BACK))
+        svc.onKeyDown(_KeyEvent(ord('M'), ord('m')))
+        svc.onKeyDown(_KeyEvent(ord('X'), ord('x')))
+        svc.onKeyDown(_KeyEvent(ord('2'), ord('2')))
+        svc.onDeactivate()
+        self.assertEqual(enqueued_habits, ['模型'])
+        self.assertEqual(enqueued_phrases, ['模型'])
+
+        # Turning off learning discards any staged disk write.
+        enqueued_habits.clear()
+        svc.rime = _StubRime()
+        svc._active = True
+        svc.onKeyDown(_KeyEvent(ord('M'), ord('m')))
+        svc.onKeyDown(_KeyEvent(ord('X'), ord('x')))
+        svc.onKeyDown(_KeyEvent(ord('1'), ord('1')))
+        self.assertIsNotNone(svc._pending_disk_commit)
+        svc.options['learning'] = 0
+        svc._flush_pending_disk_commit()
+        self.assertEqual(enqueued_habits, [])
+
 
 if __name__ == '__main__':
     unittest.main()
