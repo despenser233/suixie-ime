@@ -405,6 +405,79 @@ class TestContextScopedAndUndoCorrection(unittest.TestCase):
         top_high = out_high[0][0] if isinstance(out_high[0], list) else out_high[0]
         self.assertEqual(top_high, '都')
 
+    def test_single_initial_chinese_preserved_when_ai_returns_ascii_only(self):
+        """ASCII-only AI reply must not wipe out non-empty Chinese Rime page for single initials."""
+        cases = [
+            ('d', ['的', '大', '对', '都', '到'], [[' do', 0.03]], '的', 'do'),
+            ('w', ['我', '为', '无', '问', '完'], [[' wo', 0.03]], '我', 'wo'),
+            ('s', ['是', '说', '上', '时', '所'], [[' so', 0.03]], '是', 'so'),
+        ]
+        for code, rime_page, ai_ascii, zh_top, en_top in cases:
+            with self.subTest(mode='zh_context', code=code):
+                out_zh = rerank.rerank(ai_ascii, rime_page, code=code, syllable=False, count=5,
+                                       context='这是我', learning_on=False, dynamic=True, preedit=code)
+                words_zh = [x[0].lstrip() if isinstance(x, list) else x.lstrip() for x in out_zh]
+                self.assertIn(zh_top, words_zh)
+                self.assertEqual(words_zh[0], zh_top, (code, out_zh))
+                self.assertTrue(all(w in words_zh for w in rime_page[:2]), (code, out_zh))
+
+            with self.subTest(mode='en_context', code=code):
+                out_en = rerank.rerank(ai_ascii, rime_page, code=code, syllable=False, count=5,
+                                       context='I want to ', learning_on=False, dynamic=True, preedit=code)
+                words_en = [x[0].lstrip() if isinstance(x, list) else x.lstrip() for x in out_en]
+                self.assertEqual(words_en[0], en_top, (code, out_en))
+
+        # End-to-end IME commit check: Chinese context + 'd' + ASCII-only AI -> Space commits '的';
+        # explicit Shift+D still enters eng_mode.
+        class _MiniDRime:
+            def __init__(self):
+                self.buf = ''
+            def step(self, sym, mode=2, count=5, learning=True):
+                if sym == 'clear':
+                    self.buf = ''
+                    return '', '', []
+                if 49 <= sym <= 56:
+                    page = {'d': ['的', '大', '对', '都', '到'], 'de': ['的', '地', '得'], 'da': ['大', '打']}.get(self.buf, ['的'])
+                    w = page[min(sym - 49, len(page) - 1)]
+                    self.buf = ''
+                    return w, '', []
+                if 97 <= sym <= 122:
+                    self.buf += chr(sym)
+                    page = {'d': ['的', '大', '对', '都', '到'], 'de': ['的', '地', '得'], 'da': ['大', '打']}.get(self.buf, ['的'])
+                    return '', self.buf, page
+                return '', self.buf, []
+            def close(self):
+                pass
+
+        svc = ime_mod.SuixieTextService(object())
+        svc.options = {'ai': 1, 'mode': 2, 'count': 5, 'learning': 0, 'context': 128, 'rerank': 1, 'sentences': 0}
+        svc._habits_restored = True
+        svc.keyboardOpen = True
+        svc.rime = _MiniDRime()
+        svc.committed = []
+        svc.setCommitString = lambda s: svc.committed.append(s)
+        svc.setCompositionString = lambda s: None
+        svc.setCompositionCursor = lambda i: None
+        svc.setCandidateList = lambda xs: None
+        svc.setCandidateCursor = lambda i: None
+        svc.setShowCandidates = lambda b: None
+        svc.customizeUI = lambda **kw: None
+        svc.setSelKeys = lambda s: None
+
+        svc.context = '这是我'
+        svc.last_commit = time.monotonic()
+        svc.initials = {'d': [[' do', 0.03]]}
+        svc.onKeyDown(_KeyEvent(ord('D'), ord('d')))
+        self.assertIn('的', svc.words)
+        self.assertEqual(svc.words[0], '的')
+        svc.onKeyDown(_KeyEvent(ime_mod.VK_SPACE, ord(' ')))
+        self.assertEqual(svc.committed[-1], '的')
+
+        # Explicit Shift+D still enters English mode.
+        svc.onKeyDown(_KeyEvent(ord('D'), ord('D'), shift=True))
+        self.assertTrue(svc.eng_mode)
+        self.assertEqual(svc.words[0], 'D')
+
 
 if __name__ == '__main__':
     unittest.main()
