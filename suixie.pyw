@@ -99,7 +99,7 @@ def icon():
     p.end()
     return QIcon(image)
 
-from PySide6.QtWidgets import QStackedWidget,QScrollArea,QLayout,QComboBox,QAbstractButton,QButtonGroup
+from PySide6.QtWidgets import QStackedWidget,QScrollArea,QLayout,QComboBox,QAbstractButton,QButtonGroup,QLineEdit
 from PySide6.QtGui import QFont
 STYLE+="""
 QWidget#main {background:#f6f8f9}
@@ -114,6 +114,11 @@ QPushButton#nav:hover {background:#f3f7f6}
 QPushButton#nav:checked {background:#dcf2ea;color:#096b58;font-weight:600}
 QPushButton#outline,QComboBox {background:#fff;border:1px solid #d7e1e1;border-radius:7px;padding:6px 12px;color:#254446}
 QPushButton#outline:hover,QComboBox:hover {border-color:#479987;background:#f3fbf8}
+QPushButton#tab {background:#fff;border:1px solid #d7e1e1;border-radius:7px;padding:5px 11px;color:#53666c;font-size:13px}
+QPushButton#tab:hover {border-color:#479987;background:#f3fbf8}
+QPushButton#tab:checked {background:#dcf2ea;border-color:#74b9a8;color:#096b58;font-weight:600}
+QLineEdit#search {background:#fff;border:1px solid #d7e1e1;border-radius:7px;padding:5px 10px;color:#202c30;font-size:13px}
+QLineEdit#search:focus {border-color:#479987}
 QComboBox {min-width:147px;padding-right:18px}
 QComboBox::drop-down {border:none;width:24px}
 QComboBox QAbstractItemView {background:white;selection-background-color:#dff4eb;selection-color:#0d6154;padding:4px}
@@ -268,7 +273,10 @@ class Window(QWidget):
             col.setSpacing(3)
             col.setSizeConstraint(QLayout.SetMinimumSize)
             col.addWidget(label(name,'section'))
-            if tip: col.addWidget(label(tip,'caption'))
+            if tip:
+                tip_lbl=label(tip,'caption')
+                tip_lbl.setWordWrap(True)
+                col.addWidget(tip_lbl)
             r.addLayout(col,1)
             r.addWidget(obj)
             box.addLayout(r)
@@ -311,6 +319,7 @@ class Window(QWidget):
         field(box,'mode','拼音方案',['仅全拼','全拼 + 简拼','全拼 + 简拼 + 混拼'])
         field(box,'accept','其他联想采纳键',['Tab','Tab 或空格'])
         self.example=label('','demo')
+        self.example.setWordWrap(True)
         self.example.setMinimumHeight(50)
         box.addWidget(self.example)
         box=card(v,'常用快捷键')
@@ -367,8 +376,10 @@ class Window(QWidget):
         row(box,self.progress,None,self.manualTrainButton,self.trainButton)
         box.addWidget(label(f'新增样本满 {learning.THRESHOLD} 字时自动训练。请保持设置中心在托盘运行。','caption'))
         box=card(v,'词库导入')
-        box.addWidget(label('可导入微软拼音个人词库或自定义 UTF-8 词表，仅导入词库外新词到独立文件，不改动手工 custom_phrase.txt。','caption'))
-        row(box,None,button('导入微软拼音词库',self.import_ms_pinyin_dict,'outline'),button('导入 TXT 词表',self.import_txt_dict,'outline'),button('撤销导入',self.clear_imported_dict,'outline'))
+        imp_tip=label('可导入微软拼音个人词库或自定义 UTF-8 词表，仅导入词库外新词到独立文件，不改动手工 custom_phrase.txt。','caption')
+        imp_tip.setWordWrap(True)
+        box.addWidget(imp_tip)
+        row(box,None,button('查看词库',self.vocab_dialog,'outline'),button('导入微软拼音词库',self.import_ms_pinyin_dict,'outline'),button('导入 TXT 词表',self.import_txt_dict,'outline'),button('撤销导入',self.clear_imported_dict,'outline'))
         box=card(v,'隐私与存储')
         box.addWidget(label('训练样本以明文保存在本机。可在「样本与微调」查看或清除。','muted'))
         box.addWidget(label('模型文件保存在本机，未加密。','caption'))
@@ -513,6 +524,85 @@ class Window(QWidget):
             return
         QMessageBox.information(self,'已撤销导入',f'已删除 {p.name}（重启输入法后生效）。')
 
+    def vocab_dialog(self):
+        import import_mspinyin
+        dlg=QDialog(self)
+        dlg.setWindowTitle('随写 · 个人词库')
+        dlg.resize(700,520)
+        box=QVBoxLayout(dlg)
+        box.addWidget(label('个人词库   ·   本机词条与习惯记忆总览','head'))
+        box.addWidget(label('下方展示当前本机保存的各类个人词库与高频记忆，仅作只读查看与检索。'))
+        box.addWidget(label('词库均以明文保存在本机；导入词库与手工短语互不覆盖。','muted'))
+        path_label=label('','muted')
+        state={'sections':[],'idx':0}
+        def open_dir():
+            if not state['sections']: return
+            p=Path(state['sections'][state['idx']]['path']).parent
+            p.mkdir(parents=True,exist_ok=True)
+            os.startfile(str(p))
+        row(box,path_label,None,button('打开所在目录',open_dir,'outline'))
+        tabs_row=QHBoxLayout()
+        tabs_row.setSpacing(6)
+        group=QButtonGroup(dlg)
+        group.setExclusive(True)
+        tab_buttons=[]
+        search=QLineEdit()
+        search.setObjectName('search')
+        search.setPlaceholderText('筛选词条…')
+        search.setClearButtonEnabled(True)
+        search.setMinimumWidth(160)
+        area=QPlainTextEdit()
+        area.setReadOnly(True)
+        count_label=label('')
+        def render_view():
+            if not state['sections']: return
+            sec=state['sections'][state['idx']]
+            p=Path(sec['path'])
+            path_label.setText(f"{sec['title']} · {p}")
+            q=search.text().strip().lower()
+            total_all=sum(s['count'] for s in state['sections'])
+            if sec['error']:
+                area.setPlainText(f"读取失败：{sec['error']}")
+                count_label.setText(f"{sec['title']} 读取异常（全部词库共 {total_all} 条）")
+                return
+            lines=sec['lines']
+            if q:
+                matched=[ln for ln in lines if q in ln.lower()]
+                area.setPlainText('\n'.join(matched) if matched else '（无匹配词条）')
+                count_label.setText(f"匹配 {len(matched)} 条 · {sec['title']} {sec['count']} 条（全部词库共 {total_all} 条）")
+            elif lines:
+                area.setPlainText('\n'.join(lines))
+                count_label.setText(f"{sec['title']} {sec['count']} 条（全部词库共 {total_all} 条）")
+            else:
+                area.setPlainText(f"当前暂无词条。\n\n说明：{sec['description']}")
+                count_label.setText(f"{sec['title']} 0 条（全部词库共 {total_all} 条）")
+        def select_tab(i):
+            state['idx']=i
+            tab_buttons[i].setChecked(True)
+            render_view()
+        def reload_data():
+            state['sections']=import_mspinyin.collect_vocab_sections()
+            for i,sec in enumerate(state['sections']):
+                tab_buttons[i].setText(f"{sec['title']} ({sec['count']})")
+            render_view()
+        state['sections']=import_mspinyin.collect_vocab_sections()
+        for i,sec in enumerate(state['sections']):
+            btn=QPushButton(f"{sec['title']} ({sec['count']})")
+            btn.setObjectName('tab')
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _=False,idx=i:select_tab(idx))
+            group.addButton(btn,i)
+            tabs_row.addWidget(btn)
+            tab_buttons.append(btn)
+        tabs_row.addStretch()
+        tabs_row.addWidget(search)
+        box.addLayout(tabs_row)
+        box.addWidget(area)
+        search.textChanged.connect(render_view)
+        select_tab(0)
+        row(box,count_label,None,button('刷新',reload_data,'outline'),button('关闭',dlg.accept,'primary'))
+        dlg.exec()
+
     def begin_training(self,automatic):
         self.auto_training=automatic
         self.cancelled=False
@@ -608,6 +698,7 @@ class Window(QWidget):
                     learning.habits.LEGACY_FILE.unlink(missing_ok=True)
                     learning.habits.CODE_FILE.unlink(missing_ok=True)
                     learning.habits.LEGACY_CODE_FILE.unlink(missing_ok=True)
+                    (learning.habits.FILE.parent/'shadow_stats.json').unlink(missing_ok=True)
                     learning.en_dict.USER_DICT_FILE.unlink(missing_ok=True)
                     learning.completions.FILE.unlink(missing_ok=True)
                     learning.completions.CANDIDATES_FILE.unlink(missing_ok=True)

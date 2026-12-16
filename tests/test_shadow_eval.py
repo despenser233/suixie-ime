@@ -1,0 +1,181 @@
+"""Unit & privacy tests for shadow_eval.py and its zero-mutation integration in ime.py."""
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+import _paths
+_paths.setup()
+
+from input_methods.suixie import rerank, shadow_eval
+
+
+class TestShadowEvaluator(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.stats_path = Path(self._tmp.name) / 'shadow_stats.json'
+        self.ev = shadow_eval.ShadowEvaluator(stats_path=self.stats_path)
+        self.ev.set_enabled(True)
+        self.mem = rerank.PersonalMemory()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_privacy_no_plaintext_persisted_and_ram_cleared_on_commit(self):
+        secret_ctx = '张三昨天在机密会议室提到'
+        secret_words = ['机密代号甲', '私人词条乙', '普通词']
+        self.ev.record_page(
+            'jmdh', secret_words, [['机密代号甲', 0.25]], secret_words,
+            False, secret_ctx, self.mem, 1000.0,
+        )
+        self.ev.record_commit('机密代号甲', 0, 'jmdh', is_default_accept=True)
+        # Intra-composition candidate list must be wiped immediately after commit
+        self.assertEqual(self.ev._comp_pages, [])
+
+        self.ev.flush()
+        self.assertTrue(self.stats_path.exists())
+        raw = self.stats_path.read_text(encoding='utf8')
+        for forbidden in ('张三', '机密', '私人', '普通词', 'jmdh'):
+            self.assertNotIn(forbidden, raw)
+        parsed = json.loads(raw)
+        self.assertEqual(parsed['stats']['total_commits'], 1)
+        self.assertEqual(parsed['stats']['default_accept'], 1)
+        self.assertEqual(len(parsed['m2_weights']), shadow_eval.FEAT_DIM)
+
+    def test_intra_composition_absent_then_retyped_and_paging(self):
+        # Page 1: target absent on pure abbrev
+        self.ev.record_page(
+            'bzdzmy', ['不知道怎么一', '不知道怎么', '标准电阻'], [], ['不知道怎么一', '不知道怎么', '标准电阻'],
+            False, '换了新架构之后效果', self.mem, 1000.0, is_paging=False,
+        )
+        # Page 2: user adds suffix letters, target now at index 0
+        self.ev.record_page(
+            'bzdzmyang', ['不知道怎么样', '不知道怎么', '标准电阻'], [], ['不知道怎么样', '不知道怎么', '标准电阻'],
+            False, '换了新架构之后效果', self.mem, 1001.0, is_paging=False,
+        )
+        self.ev.record_commit('不知道怎么样', 0, 'bzdzmyang', is_default_accept=True)
+        self.assertEqual(self.ev.stats['absent_earlier_pages'], 1)
+        self.assertEqual(self.ev.stats['paging_commits'], 0)
+        self.assertEqual(self.ev.stats['extra_keys_sum'], 0)
+
+        # Now test paging + active pick at index 1
+        self.ev.record_page('d', ['的', '到', '大', '地', '但'], [], ['的', '到', '大', '地', '但'],
+                            False, '我们大家', self.mem, 1010.0, is_paging=False)
+        self.ev.record_page('d', ['得', '都', '对', '多', '打'], [], ['得', '都', '对', '多', '打'],
+                            False, '我们大家', self.mem, 1011.0, is_paging=True)
+        self.ev.record_commit('都', 1, 'd', is_default_accept=False)
+        self.assertEqual(self.ev.stats['paging_commits'], 1)
+        self.assertEqual(self.ev.stats['active_pick_2_5'], 1)
+        self.assertEqual(self.ev.stats['in_page_non_top1'], 1)
+        self.assertEqual(self.ev.stats['extra_keys_sum'], 2)  # 1 page + 1 non-top1 selection
+
+    def test_undo_reselect_rolls_back_prior_positive_feedback(self):
+        cands = ['都', '的', '到', '大', '地']
+        ai = [['都', 0.25], ['的', 0.05]]
+        # Step 1: user accidentally accepts top-1 ('都')
+        self.ev.record_page('d', cands, ai, ['的', '到', '大', '地', '但'], False, '我觉得这个', self.mem, 1000.0)
+        self.ev.record_commit('都', 0, 'd', is_default_accept=True, is_undo=False)
+        self.assertEqual(self.ev.stats['total_commits'], 1)
+        self.assertEqual(self.ev.stats['default_accept'], 1)
+        self.assertEqual(self.ev.stats['orig_top1'], 1)
+
+        # Step 2: user backspaces and re-types 'd', selects index 1 ('的') with is_undo=True
+        self.ev.record_page('d', cands, ai, ['的', '到', '大', '地', '但'], False, '我觉得这个', self.mem, 1002.0)
+        self.ev.record_commit('的', 1, 'd', is_default_accept=False, is_undo=True)
+        # Prior positive commit must be rolled back, leaving only 1 total commit (undo_reselect)
+        self.assertEqual(self.ev.stats['total_commits'], 1)
+        self.assertEqual(self.ev.stats['default_accept'], 0)
+        self.assertEqual(self.ev.stats['undo_reselect'], 1)
+        self.assertEqual(self.ev.stats['orig_top1'], 0)
+
+    def test_unaligned_commit_marked_unknown_without_updating_weights(self):
+        self.ev.record_page('mx', ['明显', '模型'], [], ['明显', '模型'], False, '测试', self.mem, 1000.0)
+        w_before = list(self.ev.model.w)
+        self.ev.record_commit('完全不相关的词', 0, 'mx', is_default_accept=True)
+        self.assertEqual(self.ev.stats['unknown'], 1)
+        self.assertEqual(self.ev.stats['total_commits'], 0)
+        self.assertEqual(self.ev.model.w, w_before)
+
+    def test_disable_and_clear_lifecycle(self):
+        self.ev.record_page('mx', ['明显', '模型'], [], ['明显', '模型'], False, '测试', self.mem, 1000.0)
+        self.ev.record_commit('模型', 1, 'mx', is_default_accept=False)
+        self.ev.flush()
+        self.assertTrue(self.stats_path.exists())
+        self.assertTrue(any(abs(x) > 1e-9 for x in self.ev.model.w))
+
+        # Disable stops recording and clears volatile buffers
+        self.ev.record_page('mx', ['明显', '模型'], [], ['明显', '模型'], False, '测试', self.mem, 1005.0)
+        self.ev.set_enabled(False)
+        self.assertEqual(self.ev._comp_pages, [])
+        self.assertIsNone(self.ev._last_commit)
+        self.ev.record_commit('模型', 1, 'mx', is_default_accept=False)
+        self.assertEqual(self.ev.stats['total_commits'], 1)
+
+        # Clear wipes disk file, counters, and weights
+        self.ev.clear_all()
+        self.assertFalse(self.stats_path.exists())
+        self.assertEqual(self.ev.stats['total_commits'], 0)
+        self.assertEqual(self.ev.model.w, [0.0] * shadow_eval.FEAT_DIM)
+
+    def test_has_mem_feature_is_disabled(self):
+        self.mem.record('mx', '模型', '训练本地大', now=990.0)
+        _, feats, _ = shadow_eval.extract_features(
+            ['模型', '明显'], [], ['明显', '模型'], 'mx', False, '训练本地大', self.mem, 1000.0, learning_on=True
+        )
+        # Index 11 (binary has_mem) must stay 0.0 while continuous pers_f (index 7) > 0
+        self.assertEqual(feats[0][11], 0.0)
+        self.assertGreater(feats[0][7], 0.0)
+
+    def test_ime_integration_zero_order_change_and_undo(self):
+        import types
+        import sys
+        # Stub PIME base modules if not running inside PIME
+        if 'textService' not in sys.modules:
+            ts_mod = types.ModuleType('textService')
+            class _FakeTS:
+                def __init__(self, client):
+                    self.client = client
+                    self.showCandidates = False
+                def setCompositionString(self, s): pass
+                def setCompositionCursor(self, i): pass
+                def setCandidateList(self, l): self._cand_list = list(l)
+                def setCandidateCursor(self, i): pass
+                def setShowCandidates(self, b): self.showCandidates = b
+                def setCommitString(self, s): self._committed = s
+                def customizeUI(self, **kw): pass
+                def setSelKeys(self, s): pass
+                def onCompositionTerminated(self, f): pass
+            ts_mod.TextService = _FakeTS
+            sys.modules['textService'] = ts_mod
+        if 'keycodes' not in sys.modules:
+            kc = types.ModuleType('keycodes')
+            for name, val in [('VK_CONTROL', 17), ('VK_MENU', 18), ('VK_CAPITAL', 20), ('VK_SHIFT', 16),
+                              ('VK_TAB', 9), ('VK_BACK', 8), ('VK_ESCAPE', 27), ('VK_UP', 38),
+                              ('VK_DOWN', 40), ('VK_SPACE', 32), ('VK_RETURN', 13)]:
+                setattr(kc, name, val)
+            sys.modules['keycodes'] = kc
+
+        from input_methods.suixie import ime
+        svc = ime.SuixieTextService(client=object())
+        svc.options = {'learning': 1, 'ai': 0, 'rerank': 1, 'count': 5, 'mode': 2, 'probability': 0}
+        svc._shadow = shadow_eval.ShadowEvaluator(stats_path=self.stats_path)
+        svc._shadow.set_enabled(True)
+        svc.code = 'mx'
+        svc.rime_page = ['明显', '模型', '冒险', '梦想', '明星']
+        svc.display(list(svc.rime_page))
+        words_with_shadow = list(svc.words)
+
+        svc._shadow.set_enabled(False)
+        svc.display(list(svc.rime_page))
+        words_without_shadow = list(svc.words)
+        # Live candidate order must be 100% identical with or without shadow evaluator
+        self.assertEqual(words_with_shadow, words_without_shadow)
+
+
+if __name__ == '__main__':
+    unittest.main()
