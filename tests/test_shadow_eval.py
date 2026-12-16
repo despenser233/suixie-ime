@@ -184,6 +184,27 @@ class TestShadowEvaluator(unittest.TestCase):
         # Live candidate order must be 100% identical with or without shadow evaluator
         self.assertEqual(words_with_shadow, words_without_shadow)
 
+        # Prediction popup mouse-click outside dismissal check
+        wins = [(100, (200, 300, 420, 460))]
+        self.assertFalse(ime._PredictionMouseWatcher._click_outside_and_hide(250, 350, wins))
+        # Outside click dismisses code-less prediction state cleanly
+        svc.code = ''
+        svc.words = ['方案', '模型']
+        svc.context = '我觉得这个'
+        svc.initials = {'f': [['方案', 0.3]]}
+        svc.showCandidates = True
+        svc._dismiss_by_mouse()
+        self.assertTrue(svc._mouse_dismissed)
+        self.assertEqual(svc.words, [])
+        self.assertEqual(svc.context, '')
+        self.assertEqual(svc.initials, {})
+        self.assertFalse(svc.showCandidates)
+        # Active pinyin composition is NOT cleared by prediction mouse dismiss
+        svc.code = 'mx'
+        svc.words = ['明显', '模型']
+        svc._dismiss_by_mouse()
+        self.assertEqual(svc.words, ['明显', '模型'])
+
     def test_progressive_5char_abbrev_not_counted_as_absent_and_classified_abbrev(self):
         # Codex regression: progressively typing z -> zg -> zgg -> zggn -> zggnh and picking top-1
         # must NOT increment absent_earlier_pages, and must classify 5-char abbrev into 'abbrev' (not full_zh).
