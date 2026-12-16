@@ -28,6 +28,10 @@ phrase_counts.json
 code_prefs.json
 shadow_stats.json
 shadow_stats.tmp
+shadow_events.jsonl
+ranker_weights.json
+ranker_weights.tmp
+ranker_feat_cache.npz
 已提交正文/
 my_phrases.json
 phrase_candidates.json

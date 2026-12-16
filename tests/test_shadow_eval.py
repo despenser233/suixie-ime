@@ -26,26 +26,29 @@ class TestShadowEvaluator(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def test_privacy_no_plaintext_persisted_and_ram_cleared_on_commit(self):
-        secret_ctx = '张三昨天在机密会议室提到'
-        secret_words = ['机密代号甲', '私人词条乙', '普通词']
+    def test_v3_stats_and_plaintext_events_recorded(self):
+        ctx = '昨天在会议室提到'
+        words = ['项目进度', '项目计划', '普通词']
         self.ev.record_page(
-            'jmdh', secret_words, [['机密代号甲', 0.25]], secret_words,
-            False, secret_ctx, self.mem, 1000.0,
+            'x m j d', words, [['项目进度', 0.25]], words,
+            False, ctx, self.mem, 1000.0,
         )
-        self.ev.record_commit('机密代号甲', 0, 'jmdh', is_default_accept=True)
-        # Intra-composition candidate list must be wiped immediately after commit
+        self.ev.record_commit('项目进度', 0, 'xmjd', is_default_accept=True)
         self.assertEqual(self.ev._comp_pages, [])
 
         self.ev.flush()
         self.assertTrue(self.stats_path.exists())
-        raw = self.stats_path.read_text(encoding='utf8')
-        for forbidden in ('张三', '机密', '私人', '普通词', 'jmdh'):
-            self.assertNotIn(forbidden, raw)
-        parsed = json.loads(raw)
+        self.assertTrue(self.ev.events_path.exists())
+        parsed = json.loads(self.stats_path.read_text(encoding='utf8'))
+        self.assertEqual(parsed['version'], shadow_eval.SCHEMA_VERSION)
         self.assertEqual(parsed['stats']['total_commits'], 1)
         self.assertEqual(parsed['stats']['default_accept'], 1)
         self.assertEqual(len(parsed['m2_weights']), shadow_eval.FEAT_DIM)
+        events = [json.loads(line) for line in self.ev.events_path.read_text(encoding='utf8').splitlines() if line.strip()]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]['target'], '项目进度')
+        self.assertEqual(events[0]['orig_top1'], '项目进度')
+        self.assertEqual(events[0]['scenario'], 'abbrev')
 
     def test_intra_composition_absent_then_retyped_and_paging(self):
         # Page 1: target absent on pure abbrev (Rime segmented preedit)
@@ -118,9 +121,12 @@ class TestShadowEvaluator(unittest.TestCase):
         self.ev.record_commit('模型', 1, 'mx', is_default_accept=False)
         self.assertEqual(self.ev.stats['total_commits'], 1)
 
-        # Clear wipes disk file, counters, and weights
+        # Clear wipes disk files (stats, events, weights), counters, and weights
+        self.ev.weights_path.write_text('{}', encoding='utf8')
         self.ev.clear_all()
         self.assertFalse(self.stats_path.exists())
+        self.assertFalse(self.ev.events_path.exists())
+        self.assertFalse(self.ev.weights_path.exists())
         self.assertEqual(self.ev.stats['total_commits'], 0)
         self.assertEqual(self.ev.model.w, [0.0] * shadow_eval.FEAT_DIM)
 
@@ -260,6 +266,104 @@ class TestShadowEvaluator(unittest.TestCase):
         ev2.flush()
         saved = json.loads(self.stats_path.read_text(encoding='utf8'))
         self.assertEqual(saved['version'], shadow_eval.SCHEMA_VERSION)
+
+    def test_v3_offline_ranker_bundle_parallel_stats_and_undo(self):
+        # Create a deterministic weights file that strongly prefers high ai_log (feature index 1)
+        lw = [0.0] * shadow_eval.RAW_FEAT_DIM
+        lw[1] = 5.0
+        W1 = [[0.0] * 4 for _ in range(shadow_eval.RAW_FEAT_DIM)]
+        W1[1][0] = 2.0
+        b1 = [0.0, 0.0, 0.0, 0.0]
+        w2 = [3.0, 0.0, 0.0, 0.0]
+        wpath = self.stats_path.with_name('ranker_weights.json')
+        wpath.write_text(json.dumps({
+            'version': 1, 'dim': shadow_eval.RAW_FEAT_DIM, 'hidden': 4,
+            'linear_w': lw, 'mlp_W1': W1, 'mlp_b1': b1, 'mlp_w2': w2, 'mlp_b2': 0.0,
+        }), encoding='utf8')
+
+        ev = shadow_eval.ShadowEvaluator(stats_path=self.stats_path, weights_path=wpath)
+        ev.set_enabled(True)
+        self.assertTrue(ev.offline.loaded)
+
+        # Orig displays ['明显', '模型'] (Orig top1 = 明显), AI gives 模型 0.45 -> Linear & MLP both pick 模型!
+        ev.record_page('m x', ['明显', '模型'], [['模型', 0.45]], ['明显', '模型'],
+                       False, '训练本地大', self.mem, 1000.0)
+        ev.record_commit('模型', 1, 'mx', is_default_accept=False)
+        self.assertEqual(ev.stats['orig_top1'], 0)
+        self.assertEqual(ev.stats['lin_loaded_commits'], 1)
+        self.assertEqual(ev.stats['lin_top1'], 1)
+        self.assertEqual(ev.stats['lin_rescue'], 1)
+        self.assertEqual(ev.stats['mlp_top1'], 1)
+        self.assertEqual(ev.stats['mlp_rescue'], 1)
+        self.assertEqual(ev.stats['by_scenario']['abbrev']['lin_rescue'], 1)
+        self.assertEqual(ev.stats['by_scenario']['abbrev']['mlp_rescue'], 1)
+
+        # Undo-reselect back to '明显' rolls back prior lin/mlp rescue counts cleanly
+        ev.record_page('m x', ['明显', '模型'], [['模型', 0.45]], ['明显', '模型'],
+                       False, '训练本地大', self.mem, 1001.0)
+        ev.record_commit('明显', 0, 'mx', is_default_accept=False, is_undo=True)
+        self.assertEqual(ev.stats['total_commits'], 1)
+        self.assertEqual(ev.stats['orig_top1'], 1)
+        self.assertEqual(ev.stats['lin_rescue'], 0)
+        self.assertEqual(ev.stats['lin_hurt'], 1)
+        self.assertEqual(ev.stats['mlp_rescue'], 0)
+        self.assertEqual(ev.stats['mlp_hurt'], 1)
+
+    def test_v3_graceful_degrade_without_weights_file(self):
+        self.assertFalse(self.ev.offline.loaded)
+        self.ev.record_page('m x', ['明显', '模型'], [['模型', 0.45]], ['明显', '模型'],
+                            False, '训练本地大', self.mem, 1000.0)
+        self.ev.record_commit('模型', 1, 'mx', is_default_accept=False)
+        self.assertEqual(self.ev.stats['total_commits'], 1)
+        self.assertEqual(self.ev.stats['lin_loaded_commits'], 0)
+        self.assertEqual(self.ev.stats['mlp_loaded_commits'], 0)
+
+    def test_v3_cross_process_32bit_parity(self):
+        import subprocess
+        pime_py = Path(r'C:\Program Files (x86)\PIME\python\python3\python.exe')
+        if not pime_py.exists():
+            return
+        try:
+            import numpy as np
+        except ImportError:
+            return
+        rng = np.random.default_rng(7)
+        lw = rng.normal(0.0, 0.3, size=(shadow_eval.RAW_FEAT_DIM,)).astype(np.float32)
+        W1 = rng.normal(0.0, 0.2, size=(shadow_eval.RAW_FEAT_DIM, 24)).astype(np.float32)
+        b1 = rng.normal(0.0, 0.1, size=(24,)).astype(np.float32)
+        w2 = rng.normal(0.0, 0.2, size=(24,)).astype(np.float32)
+        b2 = np.float32(0.05)
+        wpath = self.stats_path.with_name('ranker_weights.json')
+        wpath.write_text(json.dumps({
+            'version': 1, 'dim': shadow_eval.RAW_FEAT_DIM, 'hidden': 24,
+            'linear_w': lw.tolist(), 'mlp_W1': W1.tolist(), 'mlp_b1': b1.tolist(),
+            'mlp_w2': w2.tolist(), 'mlp_b2': float(b2),
+        }), encoding='utf8')
+        u, meta = shadow_eval.build_raw_union(
+            [['模型', 0.31], ['明显', 0.12]], ['明显', '模型', '冒险', '梦想', '明星'],
+            'mx', False, '训练本地大', self.mem, True, 'm x', count=5,
+        )
+        _, _, uf = shadow_eval.extract_shared_features(
+            ['明显', '模型'], u, [['模型', 0.31], ['明显', 0.12]], ['明显', '模型', '冒险', '梦想', '明星'],
+            'm x', 'mx', False, '训练本地大', self.mem, 1000.0, meta, True,
+        )
+        X = np.array(uf, dtype=np.float32)
+        np_lin = (X @ lw).tolist()
+        np_mlp = (np.tanh(X @ W1 + b1) @ w2 + b2).tolist()
+        script = (
+            "import json, sys; from pathlib import Path; "
+            f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / 'suixie-ime' / 'python')!r}); "
+            "from input_methods.suixie import shadow_eval; "
+            f"b = shadow_eval.OfflineRankerBundle(weights_path={str(wpath)!r}); "
+            "assert b.maybe_reload(); rows = json.loads(sys.stdin.read()); "
+            "print(json.dumps({'lin': b.score_linear(rows), 'mlp': b.score_mlp(rows)}))"
+        )
+        out = subprocess.check_output([str(pime_py), '-B', '-X', 'utf8', '-c', script], input=json.dumps(uf), text=True)
+        py32 = json.loads(out)
+        diff_lin = max(abs(a - b) for a, b in zip(np_lin, py32['lin']))
+        diff_mlp = max(abs(a - b) for a, b in zip(np_mlp, py32['mlp']))
+        self.assertLess(diff_lin, 1e-5)
+        self.assertLess(diff_mlp, 1e-5)
 
 
 if __name__ == '__main__':
