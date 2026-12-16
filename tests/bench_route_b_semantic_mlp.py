@@ -24,8 +24,6 @@ os.environ['HF_HUB_OFFLINE'] = '1'
 os.environ['HF_HUB_DISABLE_TELEMETRY'] = '1'
 
 import numpy as np
-import torch
-from transformers import AutoTokenizer, Qwen3_5ForCausalLM
 
 import _paths
 _paths.setup()
@@ -105,6 +103,8 @@ def _l2_norm(v):
 
 def _extract_representations(model_dir, texts, words, static_window=8):
     """Extract both frozen static token embeddings (last k tokens) and contextualized hidden states."""
+    import torch
+    from transformers import AutoTokenizer, Qwen3_5ForCausalLM
     tok = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
     model = Qwen3_5ForCausalLM.from_pretrained(
         model_dir, local_files_only=True, dtype=torch.bfloat16,

@@ -266,7 +266,7 @@ def _build_stress_108():
 
 
 def _build_chronological_stream():
-    """Build 80-step chronological predict-then-learn stream with realistic mixed scenarios & 5% noise."""
+    """Build 80-step chronological predict-then-learn stream with realistic mixed scenarios & 2.5% noise (2/80)."""
     stream = []
     # Mix of recurring patterns where current rules occasionally make suboptimal Top-1 choices
     # (e.g. user prefers specific English proper noun, prefers Rime over weak competing AI,
