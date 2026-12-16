@@ -48,18 +48,19 @@ class TestShadowEvaluator(unittest.TestCase):
         self.assertEqual(len(parsed['m2_weights']), shadow_eval.FEAT_DIM)
 
     def test_intra_composition_absent_then_retyped_and_paging(self):
-        # Page 1: target absent on pure abbrev
+        # Page 1: target absent on pure abbrev (Rime segmented preedit)
         self.ev.record_page(
-            'bzdzmy', ['不知道怎么一', '不知道怎么', '标准电阻'], [], ['不知道怎么一', '不知道怎么', '标准电阻'],
+            'b z d z m y', ['不知道怎么一', '不知道怎么', '标准电阻'], [], ['不知道怎么一', '不知道怎么', '标准电阻'],
             False, '换了新架构之后效果', self.mem, 1000.0, is_paging=False,
         )
         # Page 2: user adds suffix letters, target now at index 0
         self.ev.record_page(
-            'bzdzmyang', ['不知道怎么样', '不知道怎么', '标准电阻'], [], ['不知道怎么样', '不知道怎么', '标准电阻'],
+            'b z d z m yang', ['不知道怎么样', '不知道怎么', '标准电阻'], [], ['不知道怎么样', '不知道怎么', '标准电阻'],
             False, '换了新架构之后效果', self.mem, 1001.0, is_paging=False,
         )
         self.ev.record_commit('不知道怎么样', 0, 'bzdzmyang', is_default_accept=True)
         self.assertEqual(self.ev.stats['absent_earlier_pages'], 1)
+        self.assertEqual(self.ev.stats['retyped_after_absent'], 1)
         self.assertEqual(self.ev.stats['paging_commits'], 0)
         self.assertEqual(self.ev.stats['extra_keys_sum'], 0)
 
@@ -69,6 +70,7 @@ class TestShadowEvaluator(unittest.TestCase):
         self.ev.record_page('d', ['得', '都', '对', '多', '打'], [], ['得', '都', '对', '多', '打'],
                             False, '我们大家', self.mem, 1011.0, is_paging=True)
         self.ev.record_commit('都', 1, 'd', is_default_accept=False)
+        self.assertEqual(self.ev.stats['same_code_paging_absent'], 1)
         self.assertEqual(self.ev.stats['paging_commits'], 1)
         self.assertEqual(self.ev.stats['active_pick_2_5'], 1)
         self.assertEqual(self.ev.stats['in_page_non_top1'], 1)
@@ -205,6 +207,59 @@ class TestShadowEvaluator(unittest.TestCase):
         self.assertEqual(self.ev.stats['retyped_after_absent'], 1)
         self.assertEqual(self.ev.stats['absent_earlier_pages'], 1)
         self.assertEqual(self.ev.stats['by_scenario']['mixed_py']['n'], 1)
+
+    def test_normal_full_pinyin_progressive_not_counted_as_retyped_absent(self):
+        # Codex regression: normal full-pinyin typing (nihao, shijie, rengongzhineng) must NOT
+        # trigger retyped_after_absent or absent_earlier_pages.
+        cases = [
+            ('你好', [('n', ['你', '那']), ('ni', ['你', '拟']), ('ni h', ['你会', '你和']),
+                    ('ni ha', ['你哈', '你好']), ('ni hao', ['你好', '拟好'])]),
+            ('世界', [('s', ['是', '说']), ('sh', ['是', '什么']), ('shi', ['是', '时']),
+                    ('shi j', ['时间', '实际']), ('shi ji', ['实际', '世纪']), ('shi jie', ['世界', '视界'])]),
+            ('人工智能', [('r', ['人']), ('re', ['热']), ('ren', ['人']), ('ren g', ['人工']),
+                       ('ren go', ['人工']), ('ren gon', ['人工']), ('ren gong', ['人工']),
+                       ('ren gong z', ['人工智能']), ('ren gong zh', ['人工智']),
+                       ('ren gong zhi', ['人工智']), ('ren gong zhi n', ['人工智能']),
+                       ('ren gong zhi neng', ['人工智能', '人工只能'])]),
+        ]
+        t = 1000.0
+        for target, steps in cases:
+            for pre, cands in steps:
+                self.ev.record_page(pre, cands, [], cands, True, '今天', self.mem, t)
+                t += 0.1
+            self.ev.record_commit(target, 0, steps[-1][0], is_default_accept=True)
+        self.assertEqual(self.ev.stats['total_commits'], 3)
+        self.assertEqual(self.ev.stats['retyped_after_absent'], 0)
+        self.assertEqual(self.ev.stats['absent_earlier_pages'], 0)
+
+    def test_same_code_refresh_not_counted_as_paging_absent(self):
+        # Codex regression: two non-paging refreshes with same code (m x) must NOT increment
+        # same_code_paging_absent or absent_earlier_pages; track separately in same_code_refresh_absent.
+        self.ev.record_page('m x', ['明显'], [], ['明显'], False, '测试', self.mem, 1000.0, is_paging=False)
+        self.ev.record_page('m x', ['模型'], [['模型', 0.4]], ['明显'], False, '测试', self.mem, 1000.1, is_paging=False)
+        self.ev.record_commit('模型', 0, 'm x', is_default_accept=True)
+        self.assertEqual(self.ev.stats['same_code_paging_absent'], 0)
+        self.assertEqual(self.ev.stats['paging_commits'], 0)
+        self.assertEqual(self.ev.stats['absent_earlier_pages'], 0)
+        self.assertEqual(self.ev.stats['same_code_refresh_absent'], 1)
+
+    def test_schema_version_mismatch_resets_legacy_stats(self):
+        legacy = {
+            'version': 1,
+            'stats': {'total_commits': 99, 'absent_earlier_pages': 42},
+            'm2_weights': [0.1] * shadow_eval.FEAT_DIM,
+        }
+        self.stats_path.write_text(json.dumps(legacy), encoding='utf8')
+        ev2 = shadow_eval.ShadowEvaluator(stats_path=self.stats_path)
+        ev2.set_enabled(True)
+        self.assertEqual(ev2.stats['total_commits'], 0)
+        self.assertEqual(ev2.stats['absent_earlier_pages'], 0)
+        self.assertEqual(ev2.model.w, [0.0] * shadow_eval.FEAT_DIM)
+        ev2.record_page('mx', ['明显', '模型'], [], ['明显', '模型'], False, '测试', self.mem, 1000.0)
+        ev2.record_commit('模型', 1, 'mx', is_default_accept=False)
+        ev2.flush()
+        saved = json.loads(self.stats_path.read_text(encoding='utf8'))
+        self.assertEqual(saved['version'], shadow_eval.SCHEMA_VERSION)
 
 
 if __name__ == '__main__':
