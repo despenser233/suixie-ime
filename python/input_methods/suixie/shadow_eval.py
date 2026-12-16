@@ -44,25 +44,41 @@ def _empty_counters():
         'm2_hurt': 0,
         'in_page_non_top1': 0,
         'absent_earlier_pages': 0,
+        'same_code_paging_absent': 0,
+        'retyped_after_absent': 0,
         'paging_commits': 0,
         'extra_keys_sum': 0,
         'by_scenario': {
             'single_init': {'n': 0, 'orig': 0, 'm2': 0, 'rescue': 0, 'hurt': 0},
             'abbrev': {'n': 0, 'orig': 0, 'm2': 0, 'rescue': 0, 'hurt': 0},
+            'mixed_py': {'n': 0, 'orig': 0, 'm2': 0, 'rescue': 0, 'hurt': 0},
             'full_zh': {'n': 0, 'orig': 0, 'm2': 0, 'rescue': 0, 'hurt': 0},
             'eng': {'n': 0, 'orig': 0, 'm2': 0, 'rescue': 0, 'hurt': 0},
+            'unknown_sc': {'n': 0, 'orig': 0, 'm2': 0, 'rescue': 0, 'hurt': 0},
         },
     }
 
 
-def _classify_scenario(code, syllable, eng_mode, eng_ctx):
+def _classify_scenario(raw_code, norm_code, syllable, eng_mode, eng_ctx):
     if eng_mode or eng_ctx:
         return 'eng'
-    if len(code) == 1:
+    if not norm_code:
+        return 'unknown_sc'
+    if len(norm_code) == 1:
         return 'single_init'
-    if 2 <= len(code) <= 4 and not syllable and code.isalpha():
+    parts = [p for p in (raw_code or '').lower().replace("'", ' ').split() if p.isalpha()]
+    if len(parts) >= 2:
+        lens = [len(p) for p in parts]
+        if all(L == 1 for L in lens):
+            return 'abbrev'
+        if any(L == 1 for L in lens) and any(L >= 2 for L in lens):
+            return 'mixed_py'
+        return 'full_zh'
+    if syllable:
+        return 'full_zh'
+    if 2 <= len(norm_code) <= 6 and norm_code.isalpha():
         return 'abbrev'
-    return 'full_zh'
+    return 'unknown_sc'
 
 
 def extract_features(cands, ai_items, rime_page, code, syllable, context, memory, now, learning_on=True):
@@ -289,7 +305,7 @@ class ShadowEvaluator:
         snap = {
             'ver': self._ver,
             'code': norm_code,
-            'scenario': _classify_scenario(norm_code, syllable, eng_mode, eng_ctx),
+            'scenario': _classify_scenario(code, norm_code, syllable, eng_mode, eng_ctx),
             'is_paging': bool(is_paging),
             'ai_arrived': bool(ai_items),
             'base_scores': base_scores,
@@ -339,9 +355,20 @@ class ShadowEvaluator:
                     self.flush()
                 return
 
-        # Intra-composition lookback: was target absent on earlier pages, or reached via paging?
+        # Intra-composition lookback: distinguish normal progressive typing (z -> zg -> zgg -> zggn -> zggnh)
+        # from true absence (same-code paging miss, or full-initial abbrev already reached before extra letters).
         paging_steps = sum(1 for p in pages if p['is_paging'])
-        absent_earlier = any(target not in p['_words'] for p in pages[:-1])
+        last_code = last_page['code']
+        zh_len = sum(1 for ch in target if '\u4e00' <= ch <= '\u9fff')
+        same_code_absent = any(p['code'] == last_code and target not in p['_words'] for p in pages[:-1])
+        retyped_after_absent = bool(
+            zh_len >= 2 and any(
+                len(p['code']) >= zh_len and len(last_code) > len(p['code']) and target not in p['_words']
+                for p in pages[:-1]
+            )
+        )
+        absent_earlier = same_code_absent or retyped_after_absent
+        # Extra keys counts paging presses + non-top1 selection only (not progressive typing letters).
         extra_keys = paging_steps + (1 if chosen_idx > 0 else 0)
 
         # Roll back prior positive feedback if this is a same-code undo-reselect
@@ -366,6 +393,8 @@ class ShadowEvaluator:
             'm2_hurt': int(hurt),
             'in_page_non_top1': int(chosen_idx > 0),
             'absent_earlier_pages': int(absent_earlier),
+            'same_code_paging_absent': int(same_code_absent),
+            'retyped_after_absent': int(retyped_after_absent),
             'paging_commits': int(paging_steps > 0),
             'extra_keys_sum': extra_keys,
         }
