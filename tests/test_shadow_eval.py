@@ -121,12 +121,14 @@ class TestShadowEvaluator(unittest.TestCase):
         self.ev.record_commit('模型', 1, 'mx', is_default_accept=False)
         self.assertEqual(self.ev.stats['total_commits'], 1)
 
-        # Clear wipes disk files (stats, events, weights), counters, and weights
+        # Clear wipes disk files (stats, events, weights, feat_cache), counters, and weights
         self.ev.weights_path.write_text('{}', encoding='utf8')
+        self.ev.feat_cache_path.write_bytes(b'npz')
         self.ev.clear_all()
         self.assertFalse(self.stats_path.exists())
         self.assertFalse(self.ev.events_path.exists())
         self.assertFalse(self.ev.weights_path.exists())
+        self.assertFalse(self.ev.feat_cache_path.exists())
         self.assertEqual(self.ev.stats['total_commits'], 0)
         self.assertEqual(self.ev.model.w, [0.0] * shadow_eval.FEAT_DIM)
 
@@ -184,25 +186,62 @@ class TestShadowEvaluator(unittest.TestCase):
         # Live candidate order must be 100% identical with or without shadow evaluator
         self.assertEqual(words_with_shadow, words_without_shadow)
 
-        # Prediction popup mouse-click outside dismissal check
-        wins = [(100, (200, 300, 420, 460))]
-        self.assertFalse(ime._PredictionMouseWatcher._click_outside_and_hide(250, 350, wins))
-        # Outside click dismisses code-less prediction state cleanly
+        # Prediction popup mouse-click boundary, empty-list, and concurrent generation race checks
+        w = ime._PredictionMouseWatcher()
+        wins = [(100, (0, 0, 100, 100))]
+        # Inside vs exclusive right/bottom edges vs empty list
+        self.assertFalse(w._is_click_outside(0, 0, wins))
+        self.assertFalse(w._is_click_outside(99, 99, wins))
+        self.assertTrue(w._is_click_outside(100, 50, wins))
+        self.assertTrue(w._is_click_outside(50, 100, wins))
+        self.assertFalse(w._is_click_outside(400, 400, []))
+
+        # Reproducible concurrent race: stale click captured on gen1 -> main thread shows gen2 -> stale callback resumes
+        import threading
+        hidden_calls = []
+        w._hide_windows = lambda ws: hidden_calls.extend(ws)
         svc.code = ''
-        svc.words = ['方案', '模型']
-        svc.context = '我觉得这个'
-        svc.initials = {'f': [['方案', 0.3]]}
-        svc.showCandidates = True
-        svc._dismiss_by_mouse()
+        svc.words = ['旧预测A', '旧预测B']
+        svc.context = '旧上下文'
+        svc._popup_gen = 10
+        w._target = svc
+        w._gen = 10
+
+        click_captured = threading.Event()
+        new_page_shown = threading.Event()
+        race_result = []
+
+        def stale_worker():
+            gen_snapshot = 10
+            click_captured.set()
+            new_page_shown.wait(timeout=2.0)
+            race_result.append(w._try_dismiss(svc, gen_snapshot, 400, 400, wins))
+
+        t = threading.Thread(target=stale_worker)
+        t.start()
+        click_captured.wait(timeout=2.0)
+        # Main thread advances to a brand-new page (gen 11) before stale callback completes
+        svc.words = ['新预测C', '新预测D']
+        svc._popup_gen = 11
+        w._gen = 11
+        new_page_shown.set()
+        t.join(timeout=2.0)
+
+        self.assertEqual(race_result, [False])
+        self.assertEqual(hidden_calls, [])
+        self.assertEqual(svc.words, ['新预测C', '新预测D'])
+
+        # Valid dismissal on current gen (11) succeeds and hides only scoped windows
+        self.assertTrue(w._try_dismiss(svc, 11, 400, 400, wins))
+        self.assertEqual(hidden_calls, wins)
         self.assertTrue(svc._mouse_dismissed)
         self.assertEqual(svc.words, [])
         self.assertEqual(svc.context, '')
-        self.assertEqual(svc.initials, {})
         self.assertFalse(svc.showCandidates)
         # Active pinyin composition is NOT cleared by prediction mouse dismiss
         svc.code = 'mx'
         svc.words = ['明显', '模型']
-        svc._dismiss_by_mouse()
+        self.assertFalse(svc._dismiss_by_mouse())
         self.assertEqual(svc.words, ['明显', '模型'])
 
     def test_progressive_5char_abbrev_not_counted_as_absent_and_classified_abbrev(self):
@@ -319,16 +358,23 @@ class TestShadowEvaluator(unittest.TestCase):
         self.assertEqual(ev.stats['by_scenario']['abbrev']['lin_rescue'], 1)
         self.assertEqual(ev.stats['by_scenario']['abbrev']['mlp_rescue'], 1)
 
-        # Undo-reselect back to '明显' rolls back prior lin/mlp rescue counts cleanly
+        # Undo-reselect back to '明显' rolls back prior lin/mlp rescue counts cleanly (even across flush)
+        ev.flush()
         ev.record_page('m x', ['明显', '模型'], [['模型', 0.45]], ['明显', '模型'],
                        False, '训练本地大', self.mem, 1001.0)
         ev.record_commit('明显', 0, 'mx', is_default_accept=False, is_undo=True)
+        ev.flush()
         self.assertEqual(ev.stats['total_commits'], 1)
         self.assertEqual(ev.stats['orig_top1'], 1)
         self.assertEqual(ev.stats['lin_rescue'], 0)
         self.assertEqual(ev.stats['lin_hurt'], 1)
         self.assertEqual(ev.stats['mlp_rescue'], 0)
         self.assertEqual(ev.stats['mlp_hurt'], 1)
+        events = [json.loads(line) for line in ev.events_path.read_text(encoding='utf8').splitlines() if line.strip()]
+        self.assertEqual(len(events), 2)
+        self.assertTrue(events[0]['event_id'])
+        self.assertIsNone(events[0]['replaces_event_id'])
+        self.assertEqual(events[1]['replaces_event_id'], events[0]['event_id'])
 
     def test_v3_graceful_degrade_without_weights_file(self):
         self.assertFalse(self.ev.offline.loaded)

@@ -701,6 +701,7 @@ class Window(QWidget):
                     (learning.habits.FILE.parent/'shadow_stats.json').unlink(missing_ok=True)
                     (learning.habits.FILE.parent/'shadow_events.jsonl').unlink(missing_ok=True)
                     (learning.habits.FILE.parent/'ranker_weights.json').unlink(missing_ok=True)
+                    (learning.habits.FILE.parent/'ranker_feat_cache.npz').unlink(missing_ok=True)
                     learning.en_dict.USER_DICT_FILE.unlink(missing_ok=True)
                     learning.completions.FILE.unlink(missing_ok=True)
                     learning.completions.CANDIDATES_FILE.unlink(missing_ok=True)
