@@ -5,7 +5,7 @@ from keycodes import VK_CONTROL,VK_MENU,VK_CAPITAL,VK_SHIFT,VK_TAB,VK_BACK,VK_ES
 from .rime_engine import session
 
 from .bridge import Bridge
-from . import habits,rerank,en_dict,sentence_capture
+from . import habits,rerank,en_dict,sentence_capture,shadow_eval
 from .paths import resolve_root
 from collections import OrderedDict
 import queue,time,json,sys,threading
@@ -136,9 +136,8 @@ class _HabitsWriter(_CoalescedWriter):
         vocab=habits.vocabulary()
         deltas={}
         for w,c in batch.items():
-            k=vocab.get(w)
-            if k is not None:
-                deltas[k]=deltas.get(k,0)+c
+            if w in vocab:
+                deltas[w]=deltas.get(w,0)+c
         if not deltas:
             return None
         data={}
@@ -149,9 +148,9 @@ class _HabitsWriter(_CoalescedWriter):
             except (OSError,ValueError):
                 data={}
                 clean_legacy=False
-        for k,c in deltas.items():
-            data[k]=min(data.get(k,0)+c,1000000)
-        return json.dumps(data,sort_keys=True,separators=(',',':')),clean_legacy
+        for w,c in deltas.items():
+            data[w]=min(data.get(w,0)+c,1000000)
+        return json.dumps(data,ensure_ascii=False,sort_keys=True,separators=(',',':')),clean_legacy
 
 
 class _CodePrefsWriter(_CoalescedWriter):
@@ -254,6 +253,9 @@ class SuixieTextService(TextService):
         self._need_ready_prefetch=False
         self._last_commit_op=None
         self._pending_disk_commit=None
+        self._shadow=shadow_eval.ShadowEvaluator()
+        self._last_ai_items=None
+        self._last_syllable=False
 
     def _flush_pending_disk_commit(self):
         op=self._pending_disk_commit
@@ -436,6 +438,7 @@ class SuixieTextService(TextService):
             self._code_prefs.invalidate()
             self._invalidate_restore()
             self.memory.clear()
+            self._shadow.clear_all()
             self._habits_restored=False
             self._habits_present=False
             self._code_prefs_present=False
@@ -503,6 +506,7 @@ class SuixieTextService(TextService):
             self._code_prefs.invalidate()
             self._invalidate_restore()
             self._habits_restored=False
+        self._shadow.set_enabled(bool(opt('learning',0)))
         self._poll_restore()
         model_key=(opt('model',0),opt('lora',0))
         if self._mt_model_key is not None and model_key!=self._mt_model_key:
@@ -537,6 +541,8 @@ class SuixieTextService(TextService):
 
     def mixed_candidates(self,items,syllable=False):
         # Keep native indices for Rime's partial conversions and learning.
+        self._last_ai_items=items
+        self._last_syllable=bool(syllable)
         page=self.rime_page
         if not rerank.ENABLED or not self.options.get('rerank',1):
             if not items or not page: return items or page
@@ -556,7 +562,7 @@ class SuixieTextService(TextService):
                              dynamic=bool(rerank.DYNAMIC_ENABLED and self.options.get('dynamic_rerank',1)),
                              preedit=self.code)
 
-    def display(self,words):
+    def display(self,words,_shadow_paging=False):
         words=words[:self.options.get('count',5)]
         self.words=[item[0] if isinstance(item,list) else item for item in words]
         self.index=0
@@ -570,6 +576,14 @@ class SuixieTextService(TextService):
         self.native_indices=[self.rime_page.index(w[0] if isinstance(w,list) else w)
                              if self.initial_menu and (w[0] if isinstance(w,list) else w) in self.rime_page
                              else None for w in words]
+        if self.code and self.words and self._shadow.enabled:
+            now=time.monotonic()
+            ctx=self.context if now-self.last_commit<CONTEXT_TIMEOUT else ''
+            self._shadow.record_page(
+                self.code,self.words,self._last_ai_items,self.rime_page,
+                self._last_syllable,ctx,self.memory,now,
+                eng_mode=self.eng_mode,is_paging=_shadow_paging,
+            )
         if self.options.get('probability',1):
             for i,item in enumerate(words):
                 if isinstance(item,list):
@@ -596,6 +610,9 @@ class SuixieTextService(TextService):
         self.code=''
         self.eng_mode=False
         self.rime_page=[]
+        self._last_ai_items=None
+        self._last_syllable=False
+        self._shadow.abort_composition()
         self.display([])
 
     def _update_english_candidates(self):
@@ -643,6 +660,8 @@ class SuixieTextService(TextService):
         if raw.lower() not in seen:
             out.append(raw)
         self.rime_page=[]
+        self._last_ai_items=ai_hits
+        self._last_syllable=False
         self.display(out[:count])
 
     def _learn_committed(self,word):
@@ -699,6 +718,8 @@ class SuixieTextService(TextService):
         self.after_number=False
         self._flush_pending_disk_commit()
         self._last_commit_op=None
+        self._shadow.flush()
+        self._shadow.drop_undo_window()
         self.flush_sentence(use_uia=False)
         self._habits.close()
         self._code_prefs.close()
@@ -715,6 +736,7 @@ class SuixieTextService(TextService):
             self.after_number=False
             self._flush_pending_disk_commit()
             self._last_commit_op=None
+            self._shadow.drop_undo_window()
             self.flush_sentence()
             self.clear()
 
@@ -872,6 +894,7 @@ class SuixieTextService(TextService):
         self.clear()
         self._flush_pending_disk_commit()
         self._last_commit_op=None
+        self._shadow.drop_undo_window()
         self.after_number=ch.isdigit()
         self.setCommitString(text+out)
         self.append_sentence(text+out,end=(not is_decimal) and (out in '。！？!?' or out=='……'))
@@ -955,8 +978,12 @@ class SuixieTextService(TextService):
             if 65<=k<=90 and len(self.code)>=96: return True
             sym={VK_BACK:0xff08,0x21:0xff55,0x22:0xff56,0xbd:0xff55,0xbb:0xff56,0xde:39}.get(k,k+32)
             if self.initial_menu and sym in (0xff55,0xff56) and self.rime_page:
-                self.display(self.rime_page)
+                self._last_ai_items=None
+                self._last_syllable=False
+                self.display(self.rime_page,_shadow_paging=True)
                 return True
+            self._last_ai_items=None
+            self._last_syllable=False
             committed,self.code,words=self.rime.step(sym,mode,self.options.get('count',5),bool(self.options.get('learning',0)))
             self.rime_page=words
             if (not committed and (65<=k<=90 or k==VK_BACK) and self.options.get('ai',1)):
@@ -1007,7 +1034,7 @@ class SuixieTextService(TextService):
                         proper_hits=en_dict.lookup_proper(code,limit=1,use_user=use_user)
                         if proper_hits and words:
                             words=([words[0]]+proper_hits+[w for w in words[1:] if w.lower() not in {p.lower() for p in proper_hits}])[:self.options.get('count',5)]
-            self.display(words)
+            self.display(words,_shadow_paging=(sym in (0xff55,0xff56)))
             if committed:
                 self.setCommitString(committed)
                 self.append_sentence(committed)
@@ -1017,7 +1044,8 @@ class SuixieTextService(TextService):
             self.index=(self.index+(1 if k==VK_DOWN else -1))%len(self.words)
             self.setCandidateCursor(self.index)
         else:
-            idx=k-49 if 49<=k<=56 else self.index
+            vis_idx=k-49 if 49<=k<=56 else self.index
+            idx=vis_idx
             commit_code=self.code.lower().replace(' ','').replace("'",'')
             raw=k==VK_RETURN or not self.words
             if raw:
@@ -1030,6 +1058,8 @@ class SuixieTextService(TextService):
                 if not word:
                     self.code=pre
                     self.rime_page=words
+                    self._last_ai_items=None
+                    self._last_syllable=False
                     self.display(words)
                     return True
             else:
@@ -1037,6 +1067,14 @@ class SuixieTextService(TextService):
             chosen=bool(not raw and self.client is not None)
             now=time.monotonic()
             prefix=self.context if now-self.last_commit<CONTEXT_TIMEOUT else ''
+            if chosen and self.options.get('learning',0):
+                op=self._last_commit_op
+                is_undo_shadow=bool(op is not None and op['undone'] and commit_code and op['code']==commit_code and word!=op['word'])
+                is_default_accept=bool(k==VK_SPACE and vis_idx==0)
+                self._shadow.record_commit(word,vis_idx,commit_code,is_default_accept,is_undo=is_undo_shadow)
+            else:
+                self._shadow.abort_composition()
+                self._shadow.drop_undo_window()
             self.clear()
             self.setCommitString(word)
             self.append_sentence(word)
