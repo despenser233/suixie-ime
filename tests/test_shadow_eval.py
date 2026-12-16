@@ -176,6 +176,36 @@ class TestShadowEvaluator(unittest.TestCase):
         # Live candidate order must be 100% identical with or without shadow evaluator
         self.assertEqual(words_with_shadow, words_without_shadow)
 
+    def test_progressive_5char_abbrev_not_counted_as_absent_and_classified_abbrev(self):
+        # Codex regression: progressively typing z -> zg -> zgg -> zggn -> zggnh and picking top-1
+        # must NOT increment absent_earlier_pages, and must classify 5-char abbrev into 'abbrev' (not full_zh).
+        steps = [
+            ('z', ['在', '这', '中']),
+            ('z g', ['这个', '中国', '整个']),
+            ('z g g', ['中国工', '这个个', '这个功']),
+            ('z g g n', ['这个功能', '这个概念', '中国姑娘']),
+            ('z g g n h', ['这个功能很', '这个功能或', '这个功能']),
+        ]
+        for i, (pre, cands) in enumerate(steps):
+            self.ev.record_page(pre, cands, [], cands, False, '实际用下来我发现', self.mem, 1000.0 + i)
+        self.ev.record_commit('这个功能很', 0, 'zggnh', is_default_accept=True)
+        self.assertEqual(self.ev.stats['absent_earlier_pages'], 0)
+        self.assertEqual(self.ev.stats['same_code_paging_absent'], 0)
+        self.assertEqual(self.ev.stats['retyped_after_absent'], 0)
+        self.assertEqual(self.ev.stats['by_scenario']['abbrev']['n'], 1)
+        self.assertEqual(self.ev.stats['by_scenario']['full_zh']['n'], 0)
+
+    def test_mixed_pinyin_retyped_after_full_abbrev_absent(self):
+        # Full 6-letter abbrev for 6-char target misses -> user adds suffix letters (mixed_py) -> hits
+        self.ev.record_page('b z d z m y', ['不知道怎么一', '不知道怎么'], [], ['不知道怎么一', '不知道怎么'],
+                            False, '换了新架构之后效果', self.mem, 1000.0)
+        self.ev.record_page('b z d z m yang', ['不知道怎么样', '不知道怎么'], [], ['不知道怎么样', '不知道怎么'],
+                            False, '换了新架构之后效果', self.mem, 1001.0)
+        self.ev.record_commit('不知道怎么样', 0, 'bzdzmyang', is_default_accept=True)
+        self.assertEqual(self.ev.stats['retyped_after_absent'], 1)
+        self.assertEqual(self.ev.stats['absent_earlier_pages'], 1)
+        self.assertEqual(self.ev.stats['by_scenario']['mixed_py']['n'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

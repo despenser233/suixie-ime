@@ -26,6 +26,8 @@ learning_samples.txt
 user_en_words.txt
 phrase_counts.json
 code_prefs.json
+shadow_stats.json
+shadow_stats.tmp
 已提交正文/
 my_phrases.json
 phrase_candidates.json
