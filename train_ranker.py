@@ -30,6 +30,7 @@ from initial_index import InitialIndex
 from input_methods.suixie import habits, rerank, rime_engine, shadow_eval
 
 DIM = shadow_eval.RAW_FEAT_DIM
+FEATURE_SCHEMA = shadow_eval.FEATURE_SCHEMA
 HIDDEN = 24
 CACHE_FILE = habits.FILE.parent / 'ranker_feat_cache.npz'
 
@@ -172,7 +173,7 @@ def _extract_training_samples(max_steps=1200):
     lens = np.array([len(x) for x, _ in samples], dtype=np.int32)
     targets = np.array([t for _, t in samples], dtype=np.int32)
     CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(CACHE_FILE, X=X_concat, lens=lens, targets=targets, n_sents=np.array([len(lines)]))
+    np.savez_compressed(CACHE_FILE, X=X_concat, lens=lens, targets=targets, n_sents=np.array([len(lines)]), feature_schema=np.array([FEATURE_SCHEMA]))
     return samples, len(lines)
 
 
@@ -180,6 +181,9 @@ def _load_cached_samples():
     if not CACHE_FILE.exists():
         raise FileNotFoundError(f'Feature cache not found at {CACHE_FILE}; run without --from-cache first.')
     d = np.load(CACHE_FILE)
+    cached_schema = str(d['feature_schema'][0]) if 'feature_schema' in d else ''
+    if cached_schema != FEATURE_SCHEMA:
+        raise ValueError(f'Feature cache schema mismatch (got {cached_schema!r}, expected {FEATURE_SCHEMA!r}); run train_ranker.py without --from-cache to rebuild.')
     X_all = d['X']
     if X_all.ndim != 2 or X_all.shape[1] != DIM:
         got = X_all.shape[1] if X_all.ndim == 2 else X_all.shape
@@ -244,7 +248,8 @@ def train_and_export(samples, n_sents, out_path, seed=2):
     mlp_ok = sum(1 for X, t in samples if int(np.argmax(np.tanh(X @ W1 + b1) @ w2 + b2)) == t)
 
     payload = {
-        'version': 1,
+        'version': 2,
+        'feature_schema': FEATURE_SCHEMA,
         'dim': DIM,
         'hidden': HIDDEN,
         'seed': seed,

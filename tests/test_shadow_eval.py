@@ -250,7 +250,8 @@ class TestShadowEvaluator(unittest.TestCase):
         W1[1][0] = 3.0  # strong preference for ai_log
         wpath = self.stats_path.with_name('live_mlp_weights.json')
         wpath.write_text(json.dumps({
-            'version': 1, 'dim': shadow_eval.RAW_FEAT_DIM, 'hidden': 4,
+            'version': 2, 'feature_schema': shadow_eval.FEATURE_SCHEMA,
+            'dim': shadow_eval.RAW_FEAT_DIM, 'hidden': 4,
             'linear_w': lw, 'mlp_W1': W1, 'mlp_b1': [0.0] * 4,
             'mlp_w2': [4.0, 0.0, 0.0, 0.0], 'mlp_b2': 0.0,
         }), encoding='utf8')
@@ -359,7 +360,8 @@ class TestShadowEvaluator(unittest.TestCase):
         w2 = [3.0, 0.0, 0.0, 0.0]
         wpath = self.stats_path.with_name('ranker_weights.json')
         wpath.write_text(json.dumps({
-            'version': 1, 'dim': shadow_eval.RAW_FEAT_DIM, 'hidden': 4,
+            'version': 2, 'feature_schema': shadow_eval.FEATURE_SCHEMA,
+            'dim': shadow_eval.RAW_FEAT_DIM, 'hidden': 4,
             'linear_w': lw, 'mlp_W1': W1, 'mlp_b1': b1, 'mlp_w2': w2, 'mlp_b2': 0.0,
         }), encoding='utf8')
 
@@ -367,10 +369,12 @@ class TestShadowEvaluator(unittest.TestCase):
         ev.set_enabled(True)
         self.assertTrue(ev.offline.loaded)
 
-        # Orig displays ['明显', '模型'] (Orig top1 = 明显), AI gives 模型 0.45 -> Linear & MLP both pick 模型!
-        ev.record_page('m x', ['明显', '模型'], [['模型', 0.45]], ['明显', '模型'],
-                       False, '训练本地大', self.mem, 1000.0)
-        ev.record_commit('模型', 1, 'mx', is_default_accept=False)
+        # Orig rule puts '明显' at top-1 when AI is empty/weak or Rime dominates; use a case where rule picks '明显'
+        # while MLP (strongly preferring ai_log) picks '模型' even if MLP is driving live displayed order.
+        ev.record_page('m x', ['模型', '明显'], [['模型', 0.0005]], ['明显', '模型'],
+                       False, '测试', self.mem, 1000.0)
+        ev.record_commit('模型', 0, 'mx', is_default_accept=True)
+        self.assertEqual(ev.stats['live_top1'], 1)
         self.assertEqual(ev.stats['orig_top1'], 0)
         self.assertEqual(ev.stats['lin_loaded_commits'], 1)
         self.assertEqual(ev.stats['lin_top1'], 1)
@@ -382,11 +386,12 @@ class TestShadowEvaluator(unittest.TestCase):
 
         # Undo-reselect back to '明显' rolls back prior lin/mlp rescue counts cleanly (even across flush)
         ev.flush()
-        ev.record_page('m x', ['明显', '模型'], [['模型', 0.45]], ['明显', '模型'],
-                       False, '训练本地大', self.mem, 1001.0)
-        ev.record_commit('明显', 0, 'mx', is_default_accept=False, is_undo=True)
+        ev.record_page('m x', ['模型', '明显'], [['模型', 0.0005]], ['明显', '模型'],
+                       False, '测试', self.mem, 1001.0)
+        ev.record_commit('明显', 1, 'mx', is_default_accept=False, is_undo=True)
         ev.flush()
         self.assertEqual(ev.stats['total_commits'], 1)
+        self.assertEqual(ev.stats['live_top1'], 0)
         self.assertEqual(ev.stats['orig_top1'], 1)
         self.assertEqual(ev.stats['lin_rescue'], 0)
         self.assertEqual(ev.stats['lin_hurt'], 1)
@@ -394,9 +399,49 @@ class TestShadowEvaluator(unittest.TestCase):
         self.assertEqual(ev.stats['mlp_hurt'], 1)
         events = [json.loads(line) for line in ev.events_path.read_text(encoding='utf8').splitlines() if line.strip()]
         self.assertEqual(len(events), 2)
+        self.assertEqual(events[0]['live_top1'], '模型')
+        self.assertEqual(events[0]['orig_top1'], '明显')
         self.assertTrue(events[0]['event_id'])
         self.assertIsNone(events[0]['replaces_event_id'])
         self.assertEqual(events[1]['replaces_event_id'], events[0]['event_id'])
+
+    def test_v6_feature_schema_guard_and_reload_failure_clears_loaded(self):
+        import os
+        wpath = self.stats_path.with_name('schema_guard.json')
+        lw = [0.0] * shadow_eval.RAW_FEAT_DIM
+        W1 = [[0.0] * 4 for _ in range(shadow_eval.RAW_FEAT_DIM)]
+        b = shadow_eval.OfflineRankerBundle(weights_path=wpath)
+
+        # 1. Legacy 24d weights WITHOUT feature_schema must be rejected
+        wpath.write_text(json.dumps({
+            'version': 1, 'dim': shadow_eval.RAW_FEAT_DIM, 'hidden': 4,
+            'linear_w': lw, 'mlp_W1': W1, 'mlp_b1': [0.0] * 4, 'mlp_w2': [0.0] * 4, 'mlp_b2': 0.0,
+        }), encoding='utf8')
+        self.assertFalse(b.maybe_reload())
+        self.assertFalse(b.loaded)
+
+        # 2. Valid weights load cleanly
+        valid_payload = json.dumps({
+            'version': 2, 'feature_schema': shadow_eval.FEATURE_SCHEMA,
+            'dim': shadow_eval.RAW_FEAT_DIM, 'hidden': 4,
+            'linear_w': lw, 'mlp_W1': W1, 'mlp_b1': [0.0] * 4, 'mlp_w2': [0.0] * 4, 'mlp_b2': 0.0,
+        })
+        wpath.write_text(valid_payload, encoding='utf8')
+        self.assertTrue(b.maybe_reload())
+        self.assertTrue(b.loaded)
+
+        # 3. Replacing with wrong-dim / corrupted file MUST clear loaded=False so IME falls back cleanly
+        wpath.write_text(json.dumps({'version': 2, 'feature_schema': shadow_eval.FEATURE_SCHEMA, 'dim': 26}), encoding='utf8')
+        os.utime(wpath, (2000000000, 2000000000))
+        self.assertFalse(b.maybe_reload())
+        self.assertFalse(b.loaded)
+        self.assertIsNone(b.score_mlp([[0.0] * shadow_eval.RAW_FEAT_DIM]))
+
+        # 4. Recovering with valid file restores loaded=True
+        wpath.write_text(valid_payload, encoding='utf8')
+        os.utime(wpath, (2000000010, 2000000010))
+        self.assertTrue(b.maybe_reload())
+        self.assertTrue(b.loaded)
 
     def test_v3_graceful_degrade_without_weights_file(self):
         self.assertFalse(self.ev.offline.loaded)
@@ -424,7 +469,8 @@ class TestShadowEvaluator(unittest.TestCase):
         b2 = np.float32(0.05)
         wpath = self.stats_path.with_name('ranker_weights.json')
         wpath.write_text(json.dumps({
-            'version': 1, 'dim': shadow_eval.RAW_FEAT_DIM, 'hidden': 24,
+            'version': 2, 'feature_schema': shadow_eval.FEATURE_SCHEMA,
+            'dim': shadow_eval.RAW_FEAT_DIM, 'hidden': 24,
             'linear_w': lw.tolist(), 'mlp_W1': W1.tolist(), 'mlp_b1': b1.tolist(),
             'mlp_w2': w2.tolist(), 'mlp_b2': float(b2),
         }), encoding='utf8')

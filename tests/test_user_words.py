@@ -84,6 +84,13 @@ class TestUserWords(unittest.TestCase):
             self.assertIn('enable_user_dict: false', text)
             self.assertNotIn('enable_user_dict: true', text)
 
+    def test_polyphone_disambiguation_derives_exact_abbrev(self):
+        # Codex regression: derive_codes('音乐', 'yinyue') must derive 'yy', NOT 'yinle'/'yl'
+        codes = user_words.derive_codes('音乐', 'yinyue')
+        self.assertEqual(codes, ['yinyue', 'yy'])
+        self.assertNotIn('yinle', codes)
+        self.assertNotIn('yl', codes)
+
 
 if __name__ == '__main__':
     unittest.main()
