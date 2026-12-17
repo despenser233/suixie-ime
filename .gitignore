@@ -32,6 +32,7 @@ shadow_events.jsonl
 ranker_weights.json
 ranker_weights.tmp
 ranker_feat_cache.npz
+user_words.json
 已提交正文/
 my_phrases.json
 phrase_candidates.json
