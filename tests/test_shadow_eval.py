@@ -244,6 +244,28 @@ class TestShadowEvaluator(unittest.TestCase):
         self.assertFalse(svc._dismiss_by_mouse())
         self.assertEqual(svc.words, ['明显', '模型'])
 
+        # Live 26d MLP rerank path + AI prob preservation + clean fallback when mlp_rerank=0
+        lw = [0.0] * shadow_eval.RAW_FEAT_DIM
+        W1 = [[0.0] * 4 for _ in range(shadow_eval.RAW_FEAT_DIM)]
+        W1[1][0] = 3.0  # strong preference for ai_log
+        wpath = self.stats_path.with_name('live_mlp_weights.json')
+        wpath.write_text(json.dumps({
+            'version': 1, 'dim': shadow_eval.RAW_FEAT_DIM, 'hidden': 4,
+            'linear_w': lw, 'mlp_W1': W1, 'mlp_b1': [0.0] * 4,
+            'mlp_w2': [4.0, 0.0, 0.0, 0.0], 'mlp_b2': 0.0,
+        }), encoding='utf8')
+        svc._shadow = shadow_eval.ShadowEvaluator(stats_path=self.stats_path, weights_path=wpath)
+        svc._shadow.set_enabled(True)
+        svc.options = {'learning': 1, 'ai': 1, 'rerank': 1, 'mlp_rerank': 1, 'count': 5, 'mode': 2, 'probability': 1}
+        svc.code = 'm x'
+        svc.rime_page = ['明显', '模型', '冒险', '梦想', '明星']
+        out_mlp = svc.mixed_candidates([['模型', 0.45], ['明显', 0.02]], syllable=False)
+        self.assertEqual(out_mlp[0], ['模型', 0.45])
+        # Fallback cleanly when mlp_rerank=0
+        svc.options['mlp_rerank'] = 0
+        out_fb = svc.mixed_candidates([['模型', 0.45], ['明显', 0.02]], syllable=False)
+        self.assertTrue(len(out_fb) >= 2)
+
     def test_progressive_5char_abbrev_not_counted_as_absent_and_classified_abbrev(self):
         # Codex regression: progressively typing z -> zg -> zgg -> zggn -> zggnh and picking top-1
         # must NOT increment absent_earlier_pages, and must classify 5-char abbrev into 'abbrev' (not full_zh).
