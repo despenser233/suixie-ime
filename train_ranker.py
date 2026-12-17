@@ -181,6 +181,9 @@ def _load_cached_samples():
         raise FileNotFoundError(f'Feature cache not found at {CACHE_FILE}; run without --from-cache first.')
     d = np.load(CACHE_FILE)
     X_all = d['X']
+    if X_all.ndim != 2 or X_all.shape[1] != DIM:
+        got = X_all.shape[1] if X_all.ndim == 2 else X_all.shape
+        raise ValueError(f'Feature cache dim mismatch (got {got}, expected {DIM}); run train_ranker.py without --from-cache to rebuild.')
     lens = d['lens']
     targets = d['targets']
     n_sents = int(d['n_sents'][0]) if 'n_sents' in d else 0

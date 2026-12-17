@@ -389,11 +389,11 @@ class TestShadowEvaluator(unittest.TestCase):
         import subprocess
         pime_py = Path(r'C:\Program Files (x86)\PIME\python\python3\python.exe')
         if not pime_py.exists():
-            return
+            self.skipTest('32-bit PIME Python not installed')
         try:
             import numpy as np
         except ImportError:
-            return
+            self.skipTest('numpy not installed in this Python runtime')
         rng = np.random.default_rng(7)
         lw = rng.normal(0.0, 0.3, size=(shadow_eval.RAW_FEAT_DIM,)).astype(np.float32)
         W1 = rng.normal(0.0, 0.2, size=(shadow_eval.RAW_FEAT_DIM, 24)).astype(np.float32)
