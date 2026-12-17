@@ -14,6 +14,7 @@ Usage:
 import argparse
 import json
 import os
+import random
 import sys
 import time
 from pathlib import Path
@@ -34,6 +35,7 @@ CACHE_FILE = habits.FILE.parent / 'ranker_feat_cache.npz'
 
 
 def _segment_sentences(sents, vocab, char_py, max_steps=1600):
+    rng = random.Random(42)
     steps = []
     for sent in sents:
         i, n = 0, len(sent)
@@ -51,20 +53,22 @@ def _segment_sentences(sents, vocab, char_py, max_steps=1600):
                     matched = ch
                 ctx = sent[:i]
                 if len(ctx) >= 2:
-                    fp, ap = [], []
+                    pys_chosen = []
                     ok = True
                     for c in matched:
                         pys = char_py.get(c)
                         if not pys:
                             ok = False
                             break
-                        py = sorted(pys)[0]
-                        fp.append(py)
-                        ap.append(py[0])
+                        pys_chosen.append(sorted(pys)[0])
                     if ok:
+                        mp = ''
+                        if len(pys_chosen) >= 2:
+                            fi = rng.randrange(len(pys_chosen))
+                            mp = ''.join(p if k == fi else p[0] for k, p in enumerate(pys_chosen))
                         steps.append({
                             'kind': 'zh', 'ctx': ctx, 'target': matched,
-                            'full': ''.join(fp), 'abbr': ''.join(ap),
+                            'full': ''.join(pys_chosen), 'abbr': ''.join(p[0] for p in pys_chosen), 'mixed': mp,
                         })
                 i += len(matched)
             elif ch.isascii() and ch.isalpha():
@@ -77,7 +81,7 @@ def _segment_sentences(sents, vocab, char_py, max_steps=1600):
                     low = word.lower()
                     steps.append({
                         'kind': 'en', 'ctx': ctx, 'target': word,
-                        'full': low, 'abbr': low[:min(3, len(low))],
+                        'full': low, 'abbr': low[:min(3, len(low))], 'mixed': '',
                     })
                 i = j
             else:
@@ -98,7 +102,7 @@ def _extract_training_samples(max_steps=1200):
     char_py = rerank._char_pinyins()
     steps = _segment_sentences(lines, vocab, char_py, max_steps=max_steps)
 
-    unique_codes = sorted({st['full'] for st in steps} | {st['abbr'] for st in steps})
+    unique_codes = sorted({st['full'] for st in steps} | {st['abbr'] for st in steps} | {st['mixed'] for st in steps if st['mixed']})
     t0 = time.perf_counter()
     eng = rime_engine.session(ephemeral=True)
     rime_pages, rime_preedits = {}, {}
@@ -134,10 +138,10 @@ def _extract_training_samples(max_steps=1200):
         return a.lower() == b.lower() if kind == 'en' else a == b
 
     samples = []
-    for mode_tag in ('full', 'abbr'):
+    for mode_tag in ('full', 'abbr', 'mixed'):
         mem = rerank.PersonalMemory()
         for i, st in enumerate(steps):
-            code = st[mode_tag]
+            code = st.get(mode_tag, '')
             if not code:
                 continue
             ctx = st['ctx']
@@ -255,7 +259,7 @@ def train_and_export(samples, n_sents, out_path, seed=2):
     tmp = out_path.with_suffix('.tmp')
     tmp.write_text(json.dumps(payload, ensure_ascii=True, separators=(',', ':')), encoding='utf8')
     os.replace(tmp, out_path)
-    print(f'[3/3] Trained Linear(24d) & MLP(24->{HIDDEN}->1) on {len(samples)} pages ({n_sents} sents) '
+    print(f'[3/3] Trained Linear({DIM}d) & MLP({DIM}->{HIDDEN}->1) on {len(samples)} pages ({n_sents} sents) '
           f'in {train_s:.2f}s | train_top1: Linear={lin_ok}/{len(samples)}, MLP={mlp_ok}/{len(samples)}')
     print(f'EXPORTED: {out_path}')
 

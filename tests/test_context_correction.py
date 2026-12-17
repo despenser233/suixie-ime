@@ -404,6 +404,15 @@ class TestContextScopedAndUndoCorrection(unittest.TestCase):
                                  memory=mem, learning_on=True, dynamic=True, preedit='d')
         top_high = out_high[0][0] if isinstance(out_high[0], list) else out_high[0]
         self.assertEqual(top_high, '都')
+        # Low-confidence single-letter 'd' must NOT strip '的''s Rime rank score and let lower-prob '打' overtake it.
+        out_low = rerank.rerank(
+            [['登录', 0.0024], ['的', 0.00238], ['代码', 0.00168], ['对', 0.0015], ['打', 0.00139]],
+            ['打', '的', '对', '大', '都'], code='d', syllable=False, count=8,
+            context='手感还是有点差。mlp', memory=rerank.PersonalMemory(),
+            learning_on=True, dynamic=True, preedit='d',
+        )
+        top_low = out_low[0][0] if isinstance(out_low[0], list) else out_low[0]
+        self.assertEqual(top_low, '的')
 
     def test_single_initial_chinese_preserved_when_ai_returns_ascii_only(self):
         """ASCII-only AI reply must not wipe out non-empty Chinese Rime page for single initials."""
