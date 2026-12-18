@@ -698,6 +698,7 @@ class Window(QWidget):
                     learning.habits.LEGACY_FILE.unlink(missing_ok=True)
                     learning.habits.CODE_FILE.unlink(missing_ok=True)
                     learning.habits.LEGACY_CODE_FILE.unlink(missing_ok=True)
+                    learning.habits.personal_vocab.clear_all()
                     (learning.habits.FILE.parent/'shadow_stats.json').unlink(missing_ok=True)
                     (learning.habits.FILE.parent/'shadow_events.jsonl').unlink(missing_ok=True)
                     (learning.habits.FILE.parent/'ranker_weights.json').unlink(missing_ok=True)

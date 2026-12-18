@@ -14,7 +14,22 @@ SHORT_STEP2_BUDGET_S = 0.085
 
 FILE = Path(__file__).with_name('my_phrases.json')
 CANDIDATES_FILE = Path(__file__).with_name('phrase_candidates.json')
+_DEFAULT_FILE = FILE
+_DEFAULT_CAND_FILE = CANDIDATES_FILE
 AUTO_PHRASE_THRESHOLD = 3
+
+
+def _personal_vocab_mod():
+    import sys
+    p = str(Path(__file__).resolve().parent / 'suixie-ime' / 'python')
+    if p not in sys.path:
+        sys.path.insert(0, p)
+    from input_methods.suixie import personal_vocab
+    return personal_vocab
+
+
+def _use_unified():
+    return FILE == _DEFAULT_FILE and CANDIDATES_FILE == _DEFAULT_CAND_FILE
 _SENSITIVE_WORD = re.compile(r'^(?:token|password|secret|passcode|otp|cvv|cvc|pin|payment|checkout)$', re.I)
 _SENSITIVE_ZH = re.compile(r'密码|验证|校验|银行|支付|账号|口令|密钥|转账|收款|医疗|身份证|信用卡|安全码|动态码')
 
@@ -46,6 +61,26 @@ def _learn_phrases(text,threshold,include_zh=False,known_zh=None):
             if known_zh is None or s not in known_zh:
                 words.append(s)
     if not words: return []
+    if _use_unified():
+        pv = _personal_vocab_mod()
+        promoted = []
+        def _up(store):
+            book = store['phrases']
+            cand = store['phrase_candidates']
+            changed = False
+            for w in words:
+                if w in book:
+                    book[w] += 1
+                    changed = True
+                else:
+                    cand[w] = cand.get(w, 0) + 1
+                    changed = True
+                    if cand[w] >= threshold:
+                        book[w] = cand.pop(w)
+                        promoted.append(w)
+            return changed
+        pv.update(_up)
+        return promoted
     book=phrases()
     cand={k:v for k,v in _load_json(CANDIDATES_FILE).items()
           if isinstance(k,str) and 2<=len(k)<=32 and isinstance(v,int) and v>0}
@@ -68,6 +103,13 @@ def _learn_phrases(text,threshold,include_zh=False,known_zh=None):
     return promoted
 
 def phrases():
+    if _use_unified():
+        try:
+            data = _personal_vocab_mod().get_section('phrases')
+            return {s: n for s, n in data.items() if isinstance(s, str) and 2 <= len(s) <= 64
+                    and allowed('', s) and isinstance(n, int) and n >= 0}
+        except (OSError, ValueError, AttributeError):
+            return {}
     try:
         data=json.loads(FILE.read_text(encoding='utf8'))
         return {s:n for s,n in data.items() if isinstance(s,str) and 2<=len(s)<=64
@@ -76,6 +118,9 @@ def phrases():
         return {}
 
 def save(data):
+    if _use_unified():
+        _personal_vocab_mod().set_section('phrases', dict(data))
+        return
     tmp=FILE.with_suffix('.tmp')
     tmp.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf8')
     tmp.replace(FILE)

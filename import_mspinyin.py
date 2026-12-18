@@ -211,21 +211,27 @@ def import_ms_pinyin(ih_path=None, text_paths=None, rime_user_dir=None,
                 raise ValueError(f'Invalid JSON object in {src_file.name}')
         else:
             data = {}
-        eligible_keys = []
-        seen_keys = set()
+        eligible_words = []
+        seen_words = set()
         for w in in_dict_words:
             if not (2 <= len(w) <= 4):
                 continue
-            k = vocab.get(w)
-            if k is not None and k not in seen_keys:
-                seen_keys.add(k)
-                eligible_keys.append(k)
-        for k in eligible_keys[:max_freq_seed]:
-            if data.get(k, 0) < 2:
-                data[k] = 2
+            if w in vocab and w not in seen_words:
+                seen_words.add(w)
+                eligible_words.append(w)
+        for w in eligible_words[:max_freq_seed]:
+            hid = vocab[w]
+            cur = max(data.get(w, 0), data.get(hid, 0))
+            if hid in data:
+                data[w] = max(cur, 2)
+                del data[hid]
+                if cur < 2:
+                    freq_seeded += 1
+            elif cur < 2:
+                data[w] = 2
                 freq_seeded += 1
         if freq_seeded > 0:
-            habits_payload = json.dumps(data, sort_keys=True, separators=(',', ':'))
+            habits_payload = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
     if not dry_run:
         wrote_imp = False
@@ -250,6 +256,168 @@ def import_ms_pinyin(ih_path=None, text_paths=None, rime_user_dir=None,
         'import_phrase_path': str(imp_file),
         'custom_phrase_path': str(imp_file),
     }
+
+
+def _read_json_counts(path):
+    p = Path(path)
+    if not p.exists():
+        return {}
+    raw = private_store.read(p)
+    if not raw.strip():
+        return {}
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError(f'{p.name} 格式不是 JSON 对象')
+    out = {}
+    for k, v in data.items():
+        if isinstance(v, (int, float)):
+            out[str(k)] = int(v)
+    return out
+
+
+def collect_vocab_sections(
+    rime_user_dir=None,
+    habits_file=None,
+    code_prefs_file=None,
+    my_phrases_file=None,
+    candidates_file=None,
+    en_user_file=None,
+):
+    """Collect read-only summaries and display lines for all personal vocabularies."""
+    from input_methods.suixie import en_dict, personal_vocab
+
+    imp_file = import_phrase_path(rime_user_dir)
+    cust_file = custom_phrase_path(rime_user_dir)
+    use_unified = (
+        habits_file is None and code_prefs_file is None
+        and my_phrases_file is None and candidates_file is None and en_user_file is None
+    )
+    if use_unified:
+        pv_data = personal_vocab.load()
+        pv_file = personal_vocab.FILE
+    else:
+        pv_data = None
+        pv_file = None
+    hab_file = Path(habits_file) if habits_file is not None else (pv_file or habits.active_file())
+    cp_file = Path(code_prefs_file) if code_prefs_file is not None else (pv_file or habits.active_code_file())
+    mp_file = Path(my_phrases_file) if my_phrases_file is not None else (pv_file or (ROOT / 'my_phrases.json'))
+    cand_file = Path(candidates_file) if candidates_file is not None else (pv_file or (ROOT / 'phrase_candidates.json'))
+    en_file = Path(en_user_file) if en_user_file is not None else (pv_file or en_dict.USER_DICT_FILE)
+
+    sections = []
+
+    def _load_rime_table(key, title, path, desc):
+        lines = []
+        err = None
+        count = 0
+        try:
+            entries = _read_existing_phrases(path)
+            count = len(entries)
+            for (word, code), weight in entries.items():
+                lines.append(f'{word}\t{code}' if weight == 1 else f'{word}\t{code}\t{weight}')
+        except (OSError, ValueError) as exc:
+            err = str(exc)
+        sections.append({'key': key, 'title': title, 'path': path, 'description': desc, 'lines': lines, 'count': count, 'error': err})
+
+    _load_rime_table('imported', '导入词库', imp_file, '由微软拼音或 TXT 导入的词库外新词（mspinyin_import.txt），不影响手工短语。')
+    _load_rime_table('custom', '手工短语', cust_file, '手工维护的 Rime 固定短语（custom_phrase.txt），优先级高于普通词库。')
+
+    hab_lines = []
+    hab_err = None
+    hab_count = 0
+    try:
+        pc = pv_data['counts'] if use_unified else _read_json_counts(hab_file)
+        cp = pv_data['code_prefs'] if use_unified else _read_json_counts(cp_file)
+        uw = pv_data['user_words'] if use_unified else {}
+        hab_count = len(pc) + len(cp) + len(uw)
+        rev_vocab = {hid: word for word, hid in habits.vocabulary().items()}
+        for key, cnt in sorted(pc.items(), key=lambda kv: (-kv[1], kv[0])):
+            label = rev_vocab.get(key)
+            if label is None and len(key) == 24 and all(c in '0123456789abcdef' for c in key):
+                label = f'已归档词条 [{key[:8]}]'
+            hab_lines.append(f'{label or key}\t({cnt} 次)')
+        if cp:
+            if hab_lines:
+                hab_lines.append('')
+            hab_lines.append(f'# 编码偏好（{len(cp)} 条）')
+            for key, cnt in sorted(cp.items(), key=lambda kv: (-kv[1], kv[0])):
+                if '\t' in key:
+                    code, word = key.split('\t', 1)
+                    hab_lines.append(f'{word} [{code}]\t({cnt} 次)')
+                else:
+                    hab_lines.append(f'{key}\t({cnt} 次)')
+        if uw:
+            if hab_lines:
+                hab_lines.append('')
+            hab_lines.append(f'# 自造新词（{len(uw)} 条）')
+            for word, info in sorted(uw.items(), key=lambda kv: (-kv[1].get('hits', 0), kv[0])):
+                codes_s = ','.join(info.get('codes', ()))
+                hab_lines.append(f'{word} [{codes_s}]\t({info.get("hits", 0)} 次)')
+    except (OSError, ValueError) as exc:
+        hab_err = str(exc)
+    sections.append({
+        'key': 'habits',
+        'title': '个人词频与自造词',
+        'path': hab_file,
+        'description': '统一存于 personal_vocab.json 的个人词频、同码偏好与自造新词。',
+        'lines': hab_lines,
+        'count': hab_count,
+        'error': hab_err,
+    })
+
+    auto_lines = []
+    auto_err = None
+    auto_count = 0
+    try:
+        mp = pv_data['phrases'] if use_unified else _read_json_counts(mp_file)
+        cand = pv_data['phrase_candidates'] if use_unified else _read_json_counts(cand_file)
+        auto_count = len(mp) + len(cand)
+        for phrase, cnt in sorted(mp.items(), key=lambda kv: (-kv[1], kv[0])):
+            auto_lines.append(f'{phrase}\t({cnt} 次 · 已生效)')
+        if cand:
+            if auto_lines:
+                auto_lines.append('')
+            auto_lines.append(f'# 候选短语（{len(cand)} 条）')
+            for phrase, cnt in sorted(cand.items(), key=lambda kv: (-kv[1], kv[0])):
+                auto_lines.append(f'{phrase}\t({cnt} 次 · 候选)')
+    except (OSError, ValueError) as exc:
+        auto_err = str(exc)
+    sections.append({
+        'key': 'auto_phrases',
+        'title': '自动短语',
+        'path': mp_file,
+        'description': '统一存于 personal_vocab.json 的高频自动短语与候选词。',
+        'lines': auto_lines,
+        'count': auto_count,
+        'error': auto_err,
+    })
+
+    en_lines = []
+    en_err = None
+    en_count = 0
+    try:
+        if use_unified:
+            en_lines = list(pv_data['en_words'])
+            en_count = len(en_lines)
+        elif en_file.exists():
+            for line in en_file.read_text(encoding='utf-8-sig').splitlines():
+                s = line.strip()
+                if s and not s.startswith('#'):
+                    en_lines.append(s)
+            en_count = len(en_lines)
+    except (OSError, ValueError) as exc:
+        en_err = str(exc)
+    sections.append({
+        'key': 'en_user',
+        'title': '英文词库',
+        'path': en_file,
+        'description': '统一存于 personal_vocab.json 的个人英文词汇与专有名词。',
+        'lines': en_lines,
+        'count': en_count,
+        'error': en_err,
+    })
+
+    return sections
 
 
 def main():

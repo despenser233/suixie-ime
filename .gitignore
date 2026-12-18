@@ -23,6 +23,7 @@ __pycache__/
 # User private learning data, local state, and shortcuts
 *.dpapi
 learning_samples.txt
+personal_vocab.json
 user_en_words.txt
 phrase_counts.json
 code_prefs.json
