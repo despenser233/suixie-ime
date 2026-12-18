@@ -148,14 +148,59 @@ class TestPersonalVocab(unittest.TestCase):
         self.assertEqual(final['counts'].get('模型'), 7)
         self.assertEqual(final['en_words'], ['Qwen', 'Codex'])
 
-    def test_clear_all_removes_unified_and_any_legacy_files(self):
-        personal_vocab.set_section('counts', {'模型': 2}, path=self.pv_file)
-        (self.root / 'user_en_words.txt').write_text('Qwen\n', encoding='utf8')
+    def test_clear_all_removes_unified_legacy_and_backup_archive(self):
+        (self.root / 'phrase_counts.json').write_text('{"模型":2}', encoding='utf8')
+        personal_vocab.migrate_legacy(path=self.pv_file, remove_legacy=False, archive_legacy=True, strict=True)
+        backup_file = self.root / 'legacy_vocab_backup' / 'phrase_counts.json'
         self.assertTrue(self.pv_file.exists())
+        self.assertTrue(backup_file.exists())
 
         personal_vocab.clear_all(path=self.pv_file)
         self.assertFalse(self.pv_file.exists())
-        self.assertFalse((self.root / 'user_en_words.txt').exists())
+        self.assertFalse(backup_file.exists())
+        self.assertFalse((self.root / 'legacy_vocab_backup').exists())
+
+    def test_normal_write_preserves_corrupt_target_bytes(self):
+        corrupt_raw = '{"counts":{"demo":4},'
+        self.pv_file.write_text(corrupt_raw, encoding='utf8')
+        with self.assertRaises(ValueError):
+            personal_vocab.set_section('en_words', ['Test'], path=self.pv_file)
+        with self.assertRaises(ValueError):
+            personal_vocab.save(personal_vocab._empty_store(), path=self.pv_file)
+        # Corrupt target must remain byte-for-byte untouched
+        self.assertEqual(self.pv_file.read_text(encoding='utf8'), corrupt_raw)
+
+    def test_normal_write_fails_closed_on_corrupt_legacy_and_recovers_after_repair(self):
+        bad_legacy = self.root / 'phrase_counts.json'
+        bad_legacy.write_text('{"demo":', encoding='utf8')
+        with self.assertRaises(ValueError):
+            personal_vocab.set_section('en_words', ['Test'], path=self.pv_file)
+        # Must NOT create new personal_vocab.json that would shadow the legacy file
+        self.assertFalse(self.pv_file.exists())
+        self.assertTrue(bad_legacy.exists())
+
+        # After user/admin repairs the legacy file, retry succeeds and recovers counts
+        bad_legacy.write_text('{"demo":4}', encoding='utf8')
+        personal_vocab.set_section('en_words', ['Test'], path=self.pv_file)
+        data = personal_vocab.load(path=self.pv_file, auto_migrate=False)
+        self.assertEqual(data['counts'], {'demo': 4})
+        self.assertEqual(data['en_words'], ['Test'])
+
+    def test_normal_write_rejects_wrong_section_type_and_transient_read_error(self):
+        # Valid JSON, wrong section type ('counts' is a list instead of dict)
+        wrong_type_raw = '{"version":1,"counts":[1,2,3]}'
+        self.pv_file.write_text(wrong_type_raw, encoding='utf8')
+        with self.assertRaises(ValueError):
+            personal_vocab.set_section('en_words', ['Test'], path=self.pv_file)
+        self.assertEqual(self.pv_file.read_text(encoding='utf8'), wrong_type_raw)
+
+        # Transient OSError during read on valid target must preserve target intact
+        valid_raw = json.dumps(personal_vocab._empty_store())
+        self.pv_file.write_text(valid_raw, encoding='utf8')
+        with mock.patch.object(Path, 'read_text', side_effect=OSError('transient read error')):
+            with self.assertRaises(OSError):
+                personal_vocab.set_section('en_words', ['Test'], path=self.pv_file)
+        self.assertEqual(self.pv_file.read_text(encoding='utf8'), valid_raw)
 
     def test_setup_ps1_manifest_supports_isolated_import(self):
         ps1 = (ROOT / 'setup.ps1').read_text(encoding='utf8')
