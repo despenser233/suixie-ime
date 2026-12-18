@@ -77,6 +77,8 @@ def main(argv=None):
     ap.add_argument('--count', type=int, default=5)
     ap.add_argument('--json-out', default=None)
     ap.add_argument('--limit', type=int, default=0)
+    ap.add_argument('--sample-per-mode', type=int, default=0,
+                    help='L1 fixed sample: first N qualifying records per mode (all their prefix events)')
     args = ap.parse_args(argv)
 
     t_start = time.perf_counter()
@@ -87,6 +89,17 @@ def main(argv=None):
     modes = [m.strip() for m in args.modes.split(',') if m.strip()]
     if modes:
         events = [e for e in events if e.get('mode') in modes]
+    if args.sample_per_mode:
+        chosen = {}
+        for e in events:
+            m = e['mode']
+            recs = chosen.setdefault(m, [])
+            if e['record'] not in recs and len(recs) < args.sample_per_mode:
+                recs.append(e['record'])
+        keep_records = {(m, r) for m, rs in chosen.items() for r in rs}
+        events = [e for e in events if (e['mode'], e['record']) in keep_records]
+        print(f'[abc] L1 fixed sample per_mode={args.sample_per_mode} '
+              f'chosen={ {m: rs for m, rs in chosen.items()} }', flush=True)
     if args.limit:
         events = events[:args.limit]
     if not events:
