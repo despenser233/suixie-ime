@@ -334,10 +334,13 @@ if (-not $SkipPime) {
     } else {
         New-Item -ItemType Directory -Path $PimePluginDst -Force | Out-Null
         New-Item -ItemType Directory -Path (Join-Path $PimePluginDst "rime_core\data") -Force | Out-Null
-        $pyFiles = @("__init__.py","bridge.py","en_dict.py","en_words.txt","habits.py","ime.json","ime.py","icon.ico","paths.py","pinyin.py","private_store.py","rerank.py","rime_engine.py","sentence_capture.py","shadow_eval.py","user_words.py")
+        $pyFiles = @("__init__.py","bridge.py","en_dict.py","en_words.txt","habits.py","ime.json","ime.py","icon.ico","paths.py","personal_vocab.py","pinyin.py","private_store.py","rerank.py","rime_engine.py","sentence_capture.py","shadow_eval.py","user_words.py")
         foreach ($f in $pyFiles) {
             $srcFile = Join-Path $PluginSrc $f
-            if (Test-Path $srcFile) { Copy-Item $srcFile $PimePluginDst -Force }
+            if (-not (Test-Path $srcFile)) {
+                throw "Missing required Suixie plugin file: $srcFile"
+            }
+            Copy-Item $srcFile $PimePluginDst -Force
         }
         Copy-Item (Join-Path $PluginSrc "rime_core\__init__.py") (Join-Path $PimePluginDst "rime_core\") -Force
         if (Test-Path $LocalRimeDll) {

@@ -24,6 +24,8 @@ __pycache__/
 *.dpapi
 learning_samples.txt
 personal_vocab.json
+personal_vocab.lock
+legacy_vocab_backup/
 user_en_words.txt
 phrase_counts.json
 code_prefs.json
