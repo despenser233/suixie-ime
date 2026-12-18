@@ -8,12 +8,24 @@ Consolidates 6 scattered legacy files into ONE plaintext JSON file:
   - phrases           (formerly my_phrases.json)
   - phrase_candidates (formerly phrase_candidates.json)
 
-Provides thread-safe atomic read/modify/write, automatic one-shot lossless migration
-from any existing legacy files, and one-call clearing.
+Safety guarantees (aligned with Codex P0 review):
+  1. Cross-process exclusive file locking (msvcrt.locking on Windows / fcntl on POSIX)
+     combined with in-process RLock protects the entire read-modify-write, migration,
+     and clear critical sections across 32-bit PIME ime.py, 64-bit ime_worker.py,
+     and 64-bit suixie.pyw.
+  2. Fail-closed migration: distinguishes missing file vs valid empty dict vs read/
+     decrypt/JSON parse error. Any failure aborts immediately and NEVER deletes or
+     overwrites source or target files.
+  3. Post-write readback verification confirms every migrated section persisted intact
+     before archiving (default) or removing legacy files.
 """
+from contextlib import contextmanager
 import json
 import os
+import shutil
+import sys
 import threading
+import time
 from pathlib import Path
 from . import private_store
 from .paths import resolve_root
@@ -23,6 +35,75 @@ FILE = ROOT / 'personal_vocab.json'
 VERSION = 1
 
 _LOCK = threading.RLock()
+_TLS = threading.local()
+_LAST_MIGRATION_ERROR = None
+
+
+def last_migration_error():
+    return _LAST_MIGRATION_ERROR
+
+
+@contextmanager
+def _cross_process_lock(target, timeout=5.0):
+    """Reentrant in-process + exclusive cross-process lock on <target>.lock."""
+    target = Path(target)
+    depth = getattr(_TLS, 'lock_depth', 0)
+    with _LOCK:
+        if depth > 0:
+            _TLS.lock_depth = depth + 1
+            try:
+                yield
+            finally:
+                _TLS.lock_depth = depth
+            return
+
+        lock_path = target.with_suffix('.lock')
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = None
+        locked = False
+        try:
+            fh = open(lock_path, 'a+b')
+            # Ensure lock file has at least 1 byte for msvcrt.locking
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b'\x00')
+                fh.flush()
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    fh.seek(0)
+                    if sys.platform == 'win32':
+                        import msvcrt
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f'Timed out waiting for cross-process lock: {lock_path}')
+                    time.sleep(0.005)
+            _TLS.lock_depth = 1
+            yield
+        finally:
+            _TLS.lock_depth = 0
+            if fh is not None:
+                if locked:
+                    try:
+                        fh.seek(0)
+                        if sys.platform == 'win32':
+                            import msvcrt
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                        else:
+                            import fcntl
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                try:
+                    fh.close()
+                except OSError:
+                    pass
 
 
 def _empty_store():
@@ -97,15 +178,43 @@ def _normalize(data):
     return out
 
 
-def _read_legacy_dict(path):
-    try:
-        if not path.exists():
-            return {}
+def _read_dict_strict(path):
+    """Strictly read a JSON or DPAPI dict file.
+
+    Returns:
+      - None if file does not exist
+      - dict if file exists and parses cleanly (empty file -> {})
+    Raises:
+      - OSError / ValueError on I/O, DPAPI decrypt, UTF-8 decode, or JSON parse error.
+    """
+    if not path.exists():
+        return None
+    if path.suffix.lower() == '.dpapi':
         raw = private_store.read(path)
-        data = json.loads(raw or '{}')
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+        if raw is None:
+            raise ValueError(f'Failed to decrypt legacy file: {path}')
+    else:
+        raw = path.read_text(encoding='utf8')
+    text = raw.strip()
+    if not text:
         return {}
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError(f'Expected JSON object in {path}')
+    return data
+
+
+def _read_target_strict(target):
+    """Strictly read existing personal_vocab.json; raise if file exists and is corrupt."""
+    if not target.exists():
+        return _empty_store()
+    raw = target.read_text(encoding='utf8')
+    if not raw.strip():
+        raise ValueError(f'Target store is empty/truncated: {target}')
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError(f'Target store is not a JSON object: {target}')
+    return _normalize(parsed)
 
 
 def _write_atomic(path, payload):
@@ -122,84 +231,117 @@ def _write_atomic(path, payload):
             pass
 
 
-def migrate_legacy(path=None, remove_legacy=True):
-    """Merge any existing legacy files into personal_vocab.json and optionally clean them up."""
+def migrate_legacy(path=None, remove_legacy=False, archive_legacy=True, strict=True):
+    """Fail-closed migration from legacy files into personal_vocab.json.
+
+    - Strictly reads existing target (if any) and EVERY present legacy file BEFORE writing.
+    - On any read/decrypt/JSON error: raises (if strict=True) or returns False (if strict=False)
+      and leaves ALL source and target files untouched.
+    - After atomic write, reads back personal_vocab.json and verifies all sections match
+      before archiving (default) or deleting legacy files.
+    """
+    global _LAST_MIGRATION_ERROR
     target = Path(path) if path is not None else FILE
-    with _LOCK:
+    with _cross_process_lock(target):
         leg = legacy_paths(target.parent)
         present = [p for p in leg.values() if p.exists()]
         if not present:
             return False
 
-        if target.exists():
-            try:
-                base = _normalize(json.loads(target.read_text(encoding='utf8')))
-            except (OSError, ValueError):
-                base = _empty_store()
-        else:
-            base = _empty_store()
+        try:
+            base = _read_target_strict(target)
 
-        # 1. counts
-        for key in ('counts', 'counts_dpapi'):
-            for k, v in _read_legacy_dict(leg[key]).items():
-                if isinstance(k, str) and type(v) is int and 0 < v <= 1000000:
-                    base['counts'][k] = min(max(base['counts'].get(k, 0), v), 1000000)
+            # 1. Read & validate ALL legacy sources in memory first (zero mutations yet)
+            counts_sources = [_read_dict_strict(leg['counts']), _read_dict_strict(leg['counts_dpapi'])]
+            code_sources = [_read_dict_strict(leg['code_prefs']), _read_dict_strict(leg['code_prefs_dpapi'])]
+            uw_source = _read_dict_strict(leg['user_words'])
+            phrases_source = _read_dict_strict(leg['phrases'])
+            cand_source = _read_dict_strict(leg['phrase_candidates'])
+            en_lines = None
+            if leg['en_words'].exists():
+                en_lines = leg['en_words'].read_text(encoding='utf-8-sig').splitlines()
 
-        # 2. code_prefs
-        for key in ('code_prefs', 'code_prefs_dpapi'):
-            for k, v in _read_legacy_dict(leg[key]).items():
-                if isinstance(k, str) and '\t' in k and type(v) is int and 2 <= v <= 1000:
-                    base['code_prefs'][k] = max(base['code_prefs'].get(k, 0), v)
+            # 2. Merge in memory
+            for src in counts_sources:
+                if src is None:
+                    continue
+                for k, v in src.items():
+                    if isinstance(k, str) and type(v) is int and 0 < v <= 1000000:
+                        base['counts'][k] = min(max(base['counts'].get(k, 0), v), 1000000)
 
-        # 3. user_words
-        for w, info in _read_legacy_dict(leg['user_words']).items():
-            if isinstance(w, str) and isinstance(info, dict):
-                codes = [c for c in info.get('codes', ()) if isinstance(c, str) and c]
-                hits = info.get('hits', 2)
-                if codes and isinstance(hits, int) and hits >= 1:
-                    prev = base['user_words'].get(w)
-                    if prev is None:
-                        base['user_words'][w] = {'codes': codes[:6], 'hits': min(1000, hits)}
-                    else:
-                        merged_codes = list(dict.fromkeys(prev['codes'] + codes))[:6]
-                        base['user_words'][w] = {'codes': merged_codes, 'hits': max(prev['hits'], min(1000, hits))}
+            for src in code_sources:
+                if src is None:
+                    continue
+                for k, v in src.items():
+                    if isinstance(k, str) and '\t' in k and type(v) is int and 2 <= v <= 1000:
+                        base['code_prefs'][k] = max(base['code_prefs'].get(k, 0), v)
 
-        # 4. en_words
-        if leg['en_words'].exists():
-            try:
+            if uw_source is not None:
+                for w, info in uw_source.items():
+                    if isinstance(w, str) and isinstance(info, dict):
+                        codes = [c for c in info.get('codes', ()) if isinstance(c, str) and c]
+                        hits = info.get('hits', 2)
+                        if codes and isinstance(hits, int) and hits >= 1:
+                            prev = base['user_words'].get(w)
+                            if prev is None:
+                                base['user_words'][w] = {'codes': codes[:6], 'hits': min(1000, hits)}
+                            else:
+                                merged_codes = list(dict.fromkeys(prev['codes'] + codes))[:6]
+                                base['user_words'][w] = {'codes': merged_codes, 'hits': max(prev['hits'], min(1000, hits))}
+
+            if en_lines is not None:
                 seen = {w.lower() for w in base['en_words']}
-                for line in leg['en_words'].read_text(encoding='utf-8-sig').splitlines():
+                for line in en_lines:
                     s = line.strip()
                     if s and not s.startswith('#') and s.isascii() and s.lower() not in seen:
                         seen.add(s.lower())
                         base['en_words'].append(s)
-            except OSError:
-                pass
 
-        # 5. phrases & phrase_candidates
-        for k, v in _read_legacy_dict(leg['phrases']).items():
-            if isinstance(k, str) and 2 <= len(k) <= 64 and type(v) is int and v >= 0:
-                base['phrases'][k] = max(base['phrases'].get(k, 0), v)
-        for k, v in _read_legacy_dict(leg['phrase_candidates']).items():
-            if isinstance(k, str) and 2 <= len(k) <= 32 and type(v) is int and v > 0:
-                if k not in base['phrases']:
-                    base['phrase_candidates'][k] = max(base['phrase_candidates'].get(k, 0), v)
+            if phrases_source is not None:
+                for k, v in phrases_source.items():
+                    if isinstance(k, str) and 2 <= len(k) <= 64 and type(v) is int and v >= 0:
+                        base['phrases'][k] = max(base['phrases'].get(k, 0), v)
+            if cand_source is not None:
+                for k, v in cand_source.items():
+                    if isinstance(k, str) and 2 <= len(k) <= 32 and type(v) is int and v > 0:
+                        if k not in base['phrases']:
+                            base['phrase_candidates'][k] = max(base['phrase_candidates'].get(k, 0), v)
 
-        _write_atomic(target, _normalize(base))
-        if remove_legacy:
-            for p in present:
-                try:
+            expected = _normalize(base)
+            _write_atomic(target, expected)
+
+            # 3. Post-write readback verification before touching any legacy source file
+            verified = _read_target_strict(target)
+            if verified != expected:
+                raise ValueError('Post-write readback verification mismatch on personal_vocab.json')
+
+            # 4. Archive (default) or remove legacy files ONLY after verified write
+            if remove_legacy:
+                for p in present:
                     p.unlink(missing_ok=True)
-                except OSError:
-                    pass
-        return True
+            elif archive_legacy:
+                backup_dir = target.parent / 'legacy_vocab_backup'
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                for p in present:
+                    dst = backup_dir / p.name
+                    if dst.exists():
+                        dst = backup_dir / f'{p.stem}.{int(time.time())}{p.suffix}'
+                    shutil.move(str(p), str(dst))
+
+            _LAST_MIGRATION_ERROR = None
+            return True
+        except (OSError, ValueError, UnicodeError) as exc:
+            _LAST_MIGRATION_ERROR = str(exc)
+            if strict:
+                raise
+            return False
 
 
 def load(path=None, auto_migrate=True):
     target = Path(path) if path is not None else FILE
-    with _LOCK:
+    with _cross_process_lock(target):
         if auto_migrate and not target.exists():
-            migrate_legacy(target, remove_legacy=True)
+            migrate_legacy(target, remove_legacy=False, archive_legacy=True, strict=False)
         if not target.exists():
             return _empty_store()
         try:
@@ -211,14 +353,14 @@ def load(path=None, auto_migrate=True):
 
 def save(data, path=None):
     target = Path(path) if path is not None else FILE
-    with _LOCK:
+    with _cross_process_lock(target):
         _write_atomic(target, _normalize(data))
 
 
 def update(updater, path=None):
-    """Thread-safe atomic read-modify-write on personal_vocab.json."""
+    """Cross-process & thread-safe atomic read-modify-write on personal_vocab.json."""
     target = Path(path) if path is not None else FILE
-    with _LOCK:
+    with _cross_process_lock(target):
         data = load(target, auto_migrate=True)
         res = updater(data)
         if res is not False:
@@ -238,7 +380,7 @@ def set_section(name, value, path=None):
 
 def clear_all(path=None):
     target = Path(path) if path is not None else FILE
-    with _LOCK:
+    with _cross_process_lock(target):
         try:
             target.unlink(missing_ok=True)
         except OSError:
