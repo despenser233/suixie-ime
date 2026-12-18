@@ -58,6 +58,36 @@ def main(argv=None):
             seg_cache[rem] = dec._dict_segments(rem, vocab_words, mode=2, limit=10 ** 9)
         return seg_cache[rem]
 
+    def limited_segments(rem, limit):
+        """Simulate the new length-quota selection for zero-score hits.
+
+        With opening_dist/freq_map absent all hits score 0; _dict_segments calls
+        _select_with_length_quota, which round-robins across consumed lengths.
+        The unlimited call returns all hits sorted by (-consumed_len, ...).
+        """
+        full = segments(rem)
+        if limit >= len(full):
+            return full
+        by_len = {}
+        for w, l in full:
+            by_len.setdefault(l, []).append((w, l))
+        ordered_lens = sorted(by_len, reverse=True)
+        chosen = []
+        pos = {l: 0 for l in ordered_lens}
+        while len(chosen) < limit:
+            progressed = False
+            for l in ordered_lens:
+                if pos[l] < len(by_len[l]):
+                    chosen.append(by_len[l][pos[l]])
+                    pos[l] += 1
+                    progressed = True
+                    if len(chosen) >= limit:
+                        break
+            if not progressed:
+                break
+        chosen.sort(key=lambda x: (-x[1], -len(x[0]), x[0]))
+        return chosen
+
     def reachable(rec, open_limit, ext_limit, ftg=False):
         code = incremental_decode.normalize_code(rec['code'])
         target = rec['target']
@@ -69,8 +99,8 @@ def main(argv=None):
                 continue
             for l in incremental_decode.match_word_prefixes(w, code):
                 opening.append((w, l))
-        # dictionary opening candidates
-        opening.extend(segments(code)[:open_limit])
+        # dictionary opening candidates (new quota selection, opening_dist=None for C)
+        opening.extend(limited_segments(code, open_limit))
         if ftg:
             # First-token candidates require a full distribution; the structural
             # pass for C only concerns Rime + dictionary opening. D is reported
@@ -85,7 +115,7 @@ def main(argv=None):
             for pos, tp in states:
                 if pos >= n or tp >= len(target):
                     continue
-                for w, l in segments(code[pos:])[:ext_limit]:
+                for w, l in limited_segments(code[pos:], ext_limit):
                     if target.startswith(w, tp) and pos + l <= n and tp + len(w) <= len(target):
                         new.add((pos + l, tp + len(w)))
             states = new

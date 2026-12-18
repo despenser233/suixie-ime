@@ -92,33 +92,50 @@ def base_page(record, mem, bundle, idx, now_ts):
 
 
 def merge_incremental(base_words, inc_cands, count=5):
-    """Exact copy of SuixieTextService._merge_incremental's ordering."""
+    """Mirror SuixieTextService._merge_incremental (Gemini 2026-12-19 fair merge).
+
+    Base Top-1 is kept; full-cover incremental candidates follow it, then the
+    remaining base words, then partial-cover incremental candidates.
+    """
     out = []
     meta = []
-    seen = set()
+    base_list = []
+    base_seen = set()
+    for bw in (base_words or ()):
+        w = (bw[0] if isinstance(bw, list) else bw).lstrip()
+        if not w or w in base_seen:
+            continue
+        base_seen.add(w)
+        base_list.append((w, bw))
+    inc_full = []
+    inc_partial = []
     for item in (inc_cands or ()):
         if not isinstance(item, dict):
             continue
         w = (item.get('text') or '').lstrip()
-        if not w or w in seen:
+        if not w:
             continue
-        if not item.get('full_cover') and len(out) >= 1:
-            continue
-        seen.add(w)
+        (inc_full if item.get('full_cover') else inc_partial).append((w, item))
+    added = set()
+
+    def emit(word, payload, entry):
+        if word in added or len(out) >= count:
+            return
+        added.add(word)
+        out.append(payload)
+        meta.append(entry)
+
+    if base_list:
+        w0, p0 = base_list[0]
+        emit(w0, p0, ('base', {'text': w0, 'full_cover': True}))
+    for w, item in inc_full:
         ap = item.get('ai_prob')
-        out.append([w, ap] if ap is not None else w)
-        meta.append(('inc', item))
-        if len(out) >= count:
-            return out, meta
-    for bw in (base_words or ()):
-        w = (bw[0] if isinstance(bw, list) else bw).lstrip()
-        if not w or w in seen:
-            continue
-        seen.add(w)
-        out.append(bw)
-        meta.append(('base', {'text': w, 'full_cover': True}))
-        if len(out) >= count:
-            break
+        emit(w, [w, ap] if ap is not None else w, ('inc', item))
+    for w, bw in base_list[1:]:
+        emit(w, bw, ('base', {'text': w, 'full_cover': True}))
+    for w, item in inc_partial:
+        ap = item.get('ai_prob')
+        emit(w, [w, ap] if ap is not None else w, ('inc', item))
     return out, meta
 
 
