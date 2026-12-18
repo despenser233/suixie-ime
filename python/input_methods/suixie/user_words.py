@@ -136,7 +136,7 @@ class UserWordStore:
             tmp = self.path.with_suffix('.tmp')
             tmp.write_text(json.dumps(self.words, ensure_ascii=False, sort_keys=True, separators=(',', ':')), encoding='utf8')
             os.replace(tmp, self.path)
-        except OSError:
+        except (OSError, ValueError):
             pass
 
     def clear(self):
@@ -150,7 +150,7 @@ class UserWordStore:
                     personal_vocab.set_section('user_words', {})
             else:
                 self.path.unlink(missing_ok=True)
-        except OSError:
+        except (OSError, ValueError):
             pass
 
     def reset_buffer(self):

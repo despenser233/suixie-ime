@@ -155,7 +155,7 @@ def promote_from_text(text, min_hits=2, max_words=2000):
             _USER_STAMP = -1
             _USER_ENTRIES = []
             _USER_KEYS = []
-    except OSError:
+    except (OSError, ValueError):
         pass
     return promoted
 

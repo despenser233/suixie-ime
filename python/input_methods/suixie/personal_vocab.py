@@ -204,6 +204,18 @@ def _read_dict_strict(path):
     return data
 
 
+def _validate_section_types(parsed, path):
+    """Strictly validate top-level section types on an existing store before any write."""
+    if not isinstance(parsed, dict):
+        raise ValueError(f'Target store is not a JSON object: {path}')
+    dict_sections = ('counts', 'code_prefs', 'user_words', 'phrases', 'phrase_candidates')
+    for key in dict_sections:
+        if key in parsed and not isinstance(parsed[key], dict):
+            raise ValueError(f'Invalid type for section {key!r} in {path}: expected dict')
+    if 'en_words' in parsed and not isinstance(parsed['en_words'], list):
+        raise ValueError(f"Invalid type for section 'en_words' in {path}: expected list")
+
+
 def _read_target_strict(target):
     """Strictly read existing personal_vocab.json; raise if file exists and is corrupt."""
     if not target.exists():
@@ -212,9 +224,24 @@ def _read_target_strict(target):
     if not raw.strip():
         raise ValueError(f'Target store is empty/truncated: {target}')
     parsed = json.loads(raw)
-    if not isinstance(parsed, dict):
-        raise ValueError(f'Target store is not a JSON object: {target}')
+    _validate_section_types(parsed, target)
     return _normalize(parsed)
+
+
+def _load_for_write_strict(target):
+    """Strict loader for write paths (update/set_section/save) inside cross-process lock.
+
+    - If target exists: strictly read & validate section types (never overwrite corrupt target).
+    - Else if any legacy file exists: strictly migrate first (never shadow corrupt legacy with a new file).
+    - Only when neither target nor legacy files exist: initialize an empty store.
+    """
+    if target.exists():
+        return _read_target_strict(target)
+    leg = legacy_paths(target.parent)
+    if any(p.exists() for p in leg.values()):
+        migrate_legacy(target, remove_legacy=False, archive_legacy=True, strict=True)
+        return _read_target_strict(target)
+    return _empty_store()
 
 
 def _write_atomic(path, payload):
@@ -353,17 +380,21 @@ def load(path=None, auto_migrate=True):
 
 def save(data, path=None):
     target = Path(path) if path is not None else FILE
+    _validate_section_types(data, target)
     with _cross_process_lock(target):
+        # Guard against overwriting a corrupt existing target or shadowing corrupt legacy files
+        _load_for_write_strict(target)
         _write_atomic(target, _normalize(data))
 
 
 def update(updater, path=None):
-    """Cross-process & thread-safe atomic read-modify-write on personal_vocab.json."""
+    """Cross-process & thread-safe atomic read-modify-write on personal_vocab.json (fail-closed)."""
     target = Path(path) if path is not None else FILE
     with _cross_process_lock(target):
-        data = load(target, auto_migrate=True)
+        data = _load_for_write_strict(target)
         res = updater(data)
         if res is not False:
+            _validate_section_types(data, target)
             _write_atomic(target, _normalize(data))
         return data
 
@@ -380,13 +411,22 @@ def set_section(name, value, path=None):
 
 def clear_all(path=None):
     target = Path(path) if path is not None else FILE
+    errors = []
     with _cross_process_lock(target):
         try:
             target.unlink(missing_ok=True)
-        except OSError:
-            pass
+        except OSError as exc:
+            errors.append(f'{target.name}: {exc}')
         for p in legacy_paths(target.parent).values():
             try:
                 p.unlink(missing_ok=True)
-            except OSError:
-                pass
+            except OSError as exc:
+                errors.append(f'{p.name}: {exc}')
+        backup_dir = target.parent / 'legacy_vocab_backup'
+        if backup_dir.exists():
+            try:
+                shutil.rmtree(backup_dir)
+            except OSError as exc:
+                errors.append(f'{backup_dir.name}: {exc}')
+    if errors:
+        raise OSError('Failed to clear some personal vocab files: ' + '; '.join(errors))
