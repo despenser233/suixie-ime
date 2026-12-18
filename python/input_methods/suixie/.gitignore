@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+rime_core/rime.dll
+rime_core/data/essay.txt
+rime_core/data/pinyin_simp.dict.yaml
+rime_core/data/build/
+vendor/
