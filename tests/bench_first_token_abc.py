@@ -18,6 +18,7 @@ import argparse
 import json
 import pickle
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -78,8 +79,10 @@ def main(argv=None):
     ap.add_argument('--limit', type=int, default=0)
     args = ap.parse_args(argv)
 
+    t_start = time.perf_counter()
     with open(args.events, 'rb') as f:
         data = pickle.load(f)
+    t_loaded = time.perf_counter()
     events = data['events']
     modes = [m.strip() for m in args.modes.split(',') if m.strip()]
     if modes:
@@ -222,6 +225,8 @@ def main(argv=None):
         Path(args.json_out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.json_out).write_text(json.dumps(out, ensure_ascii=True, indent=2), encoding='utf8')
         print('json:', args.json_out)
+    print(f'[timing] load={t_loaded - t_start:.3f}s total={time.perf_counter() - t_start:.3f}s',
+          flush=True)
     return 0
 
 
