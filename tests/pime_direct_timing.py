@@ -24,7 +24,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 PIME = r'C:\Program Files (x86)\PIME\python'
-TEST_ROOT = Path(r'E:\AI\suixie_pime_bench_root')
+TEST_ROOT = Path(os.environ.get('PIME_TEST_ROOT') or r'E:\AI\suixie_pime_bench_root')
 PLUGIN_SRC = TEST_ROOT / 'suixie-ime' / 'python'
 BENCH = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local') / 'SuixieIME' / 'bench'
 EVENTS_DESIGN = BENCH / 'first_token_events_v1.pkl'
@@ -55,8 +55,17 @@ def write_settings(direct):
     opts.pop('first_token_guide', None)
     opts.pop('segment_predict', None)
     tmp = SETTINGS.with_suffix('.tmp')
-    tmp.write_text(json.dumps(opts, ensure_ascii=False, indent=2), encoding='utf8')
-    tmp.replace(SETTINGS)
+    payload = json.dumps(opts, ensure_ascii=False, indent=2)
+    tmp.write_text(payload, encoding='utf8')
+    for _ in range(20):
+        try:
+            tmp.replace(SETTINGS)
+            return
+        except PermissionError:
+            time.sleep(0.025)
+    # A concurrent reader can hold settings.json without delete sharing on
+    # Windows.  The test root is private, so a direct write is safe here.
+    SETTINGS.write_text(payload, encoding='utf8')
 
 
 def lcp_len(a, b):
@@ -175,6 +184,11 @@ PROFILES = {
     'normal': {'gap': 0.07, 'wait': 0.12, 'pause_after': None, 'backspace_at': None},
     'pause': {'gap': 0.07, 'wait': 0.45, 'pause_after': 3, 'backspace_at': None},
     'backspace': {'gap': 0.07, 'wait': 0.12, 'pause_after': None, 'backspace_at': 3},
+    # Cross grid: prefetch wait x inter-key gap. No other profile effects.
+    'g_w0g0': {'gap': 0.0, 'wait': 0.0, 'pause_after': None, 'backspace_at': None},
+    'g_w120g0': {'gap': 0.0, 'wait': 0.12, 'pause_after': None, 'backspace_at': None},
+    'g_w0g40': {'gap': 0.04, 'wait': 0.0, 'pause_after': None, 'backspace_at': None},
+    'g_w120g40': {'gap': 0.04, 'wait': 0.12, 'pause_after': None, 'backspace_at': None},
 }
 
 
@@ -206,7 +220,12 @@ class TimedQueue:
         return data
 
     def get_nowait(self):
-        return self.q.get_nowait()
+        data = self.q.get_nowait()
+        if isinstance(self.payload, dict) and self.payload.get('prefetch'):
+            info = self.probe.get('prefetch')
+            if info is not None and info.get('queue') is self:
+                info['consumed_ts'] = time.perf_counter()
+        return data
 
 
 def main(argv=None):
@@ -214,6 +233,10 @@ def main(argv=None):
     ap.add_argument('--smoke', action='store_true')
     ap.add_argument('--cold-on', action='store_true',
                     help='one first-plan sequence, direct ON only, for a cold-start measurement')
+    ap.add_argument('--grid', action='store_true',
+                    help='prefetch-wait x inter-key-gap cross replay on trigger sequences')
+    ap.add_argument('--partial', action='store_true',
+                    help='test direct partial commit -> remaining code -> immediate next key')
     ap.add_argument('--json-out', default=str(BENCH / 'pime_direct_timing.json'))
     args = ap.parse_args(argv)
 
@@ -224,7 +247,7 @@ def main(argv=None):
         f"{s['label']}({s['mode']},{len(s['code'])} keys,ctx={'yes' if s['ctx'] else 'no'})"
         for s in seqs), flush=True)
 
-    probe = {'cur': None, 'timeouts': 0}
+    probe = {'cur': None, 'timeouts': 0, 'prefetch': None}
 
     orig_submit = ime.Bridge.submit
 
@@ -238,7 +261,13 @@ def main(argv=None):
         cur = probe.get('cur')
         if cur is not None and isinstance(text, dict) and 'spelling' in text:
             cur['spelling_submits'] += 1
-        return TimedQueue(q, text, probe)
+        tq = TimedQueue(q, text, probe)
+        if isinstance(text, dict) and text.get('prefetch'):
+            probe['prefetch'] = {
+                'queue': tq, 'submit_ts': time.perf_counter(),
+                'arrival_ts': None, 'consumed_ts': None, 'payload': text,
+            }
+        return tq
 
     ime.Bridge.submit = patched_submit
 
@@ -284,10 +313,166 @@ def main(argv=None):
     worker_wait_ms = (time.perf_counter() - t_wait) * 1000.0
     print(f'[timing] worker_ready_ms_after_activation={worker_wait_ms:.1f}', flush=True)
 
+    def make_cur(label, key_i, target, fw_len, full_code):
+        return {
+            'label': label, 'profile': 'partial', 'direct': True,
+            'plan_idx': -1, 'key_i': key_i, 'kind': 'char', 'target': target,
+            'fw_len': fw_len, 'full_code': full_code,
+            'prefetch_ready': False, 'prefetch_ms': 0.0,
+            'initials_before': False, 'prefetch_waiting_before': False,
+            'spelling_submits': 0, 'spelling_returns': 0, 'spelling_timeouts': 0,
+            'dist_ready': 0, 'direct_pick_returned': 0, 'apply_calls': 0,
+            'direct_applied': 0, 'no_submit': 0, 'worker_get_ms': [], 'rime_ms': [],
+        }
+
+    def key_msg(kcode, seqnum=1):
+        return {
+            'method': 'onKeyDown', 'seqNum': seqnum, 'charCode': 0,
+            'keyCode': kcode, 'repeatCount': 1, 'scanCode': 0,
+            'isExtended': False, 'keyStates': [0] * 256,
+        }
+
+    if args.partial:
+        candidates = [s for s in seqs if s['label'] in ('hurt4_new', 'rescue_abbr')]
+        print('[partial] candidates:', [s['label'] for s in candidates], flush=True)
+        result = None
+        for seq in candidates:
+            write_settings(True)
+            svc.clear()
+            svc.sync(True)
+            svc.options['first_token_guide'] = 0
+            svc.options['segment_predict'] = 0
+            svc.context = ''
+            svc.last_commit = 0.0
+            probe['prefetch'] = None
+            svc.context = seq['ctx']
+            svc.last_commit = time.monotonic()
+            svc._ctx_ver += 1
+            svc._start_prefetch(seq['ctx'], svc._ctx_ver)
+            deadline = time.perf_counter() + 0.8
+            while time.perf_counter() < deadline and not svc.initials:
+                svc._poll_prefetch()
+                time.sleep(0.005)
+            svc._poll_prefetch()
+            direct_applied = 0
+            for i, ch in enumerate(seq['code']):
+                cur = make_cur(seq['label'], i, seq['target'], seq['fw_len'], seq['fully_code'])
+                probe['cur'] = cur
+                svc.handleRequest(key_msg(ord(ch.upper()), i + 1))
+                direct_applied += cur['direct_applied']
+                probe['cur'] = None
+                time.sleep(0.07)
+            top = first_top_word(svc)
+            commit_code = normalize(svc.code)
+            meta = svc._inc_meta.get(top.lstrip()) if top else None
+            partial_ok = bool(
+                direct_applied > 0 and meta and
+                0 < int(meta.get('consumed_len', 0)) < len(commit_code) and
+                svc.initial_menu and svc.native_indices and svc.native_indices[0] is None and
+                not svc._selection_frozen
+            )
+            print('[partial]', {'seq': seq['label'], 'direct_applied': direct_applied,
+                                'meta_present': bool(meta), 'partial_ok': partial_ok,
+                                'prefetch_ready_before_type': bool(svc.initials)}, flush=True)
+            if not partial_ok:
+                svc.clear()
+                continue
+            consumed = int(meta.get('consumed_len', 0))
+            before = {
+                'code_len': len(commit_code), 'top_meta_len': len((meta.get('text') or '').strip()),
+                'consumed_len': consumed,
+            }
+            # Select Top-1 with space: this enters the direct partial-commit branch.
+            probe['cur'] = make_cur(seq['label'] + '/select', 0, seq['target'], seq['fw_len'], seq['fully_code'])
+            svc.handleRequest(key_msg(32, 99))
+            probe['cur'] = None
+            after_select = {
+                'code_len': len(normalize(svc.code)),
+                'context_len': len(svc.context),
+                'prefetch_inflight': svc._prefetch is not None,
+                'need_ready_prefetch': bool(svc._need_ready_prefetch),
+                'initials_len': len(svc.initials),
+                'words_len': len(svc.words),
+                'rime_page_len': len(svc.rime_page),
+            }
+            # Immediate next key while the remainder is still in composition.
+            cur = make_cur(seq['label'] + '/next', 0, seq['target'], seq['fw_len'], seq['fully_code'])
+            probe['cur'] = cur
+            t0 = time.perf_counter()
+            svc.handleRequest(key_msg(ord('W'), 100))
+            dt = (time.perf_counter() - t0) * 1000.0
+            probe['cur'] = None
+            immediate = {
+                'latency_ms': dt,
+                'spelling_submits': cur['spelling_submits'],
+                'timeouts': cur['spelling_timeouts'],
+                'dist_ready': cur['dist_ready'],
+                'prefetch_inflight_after': svc._prefetch is not None,
+                'initials_len_after': len(svc.initials),
+                'code_len_after': len(normalize(svc.code)),
+            }
+            # Give a late prefetch a short chance, then type another key.
+            time.sleep(0.20)
+            svc._poll_prefetch()
+            late = {
+                'prefetch_inflight': svc._prefetch is not None,
+                'initials_len': len(svc.initials),
+            }
+            cur2 = make_cur(seq['label'] + '/next2', 1, seq['target'], seq['fw_len'], seq['fully_code'])
+            probe['cur'] = cur2
+            svc.handleRequest(key_msg(ord('W'), 101))
+            probe['cur'] = None
+            late['spelling_submits'] = cur2['spelling_submits']
+            late['timeouts'] = cur2['spelling_timeouts']
+            late['dist_ready'] = cur2['dist_ready']
+            result = {'seq': seq['label'], 'before': before, 'after_select': after_select,
+                      'immediate': immediate, 'after_wait': late}
+            svc.clear()
+            break
+        print('[partial] result:', result, flush=True)
+        return 0
+
     runs = []
     record_rows = []
+    if args.grid:
+        # Warm Rime and the worker path before the measured grid.  The cold-start
+        # first run was measured separately; without this, early key latencies can
+        # hide the prefetch race we are trying to isolate.
+        warm = next((s for s in seqs if s['label'] == 'rescue_abbr'), seqs[0])
+        write_settings(True)
+        svc.clear()
+        svc.sync(True)
+        svc.options['first_token_guide'] = 0
+        svc.options['segment_predict'] = 0
+        svc.context = ''
+        svc.last_commit = 0.0
+        svc.context = warm['ctx']
+        svc.last_commit = time.monotonic()
+        svc._ctx_ver += 1
+        svc._start_prefetch(warm['ctx'], svc._ctx_ver)
+        deadline = time.perf_counter() + 0.5
+        while time.perf_counter() < deadline and not svc.initials:
+            svc._poll_prefetch()
+            time.sleep(0.005)
+        svc._poll_prefetch()
+        for ch in warm['code']:
+            msg = {
+                'method': 'onKeyDown', 'seqNum': 1, 'charCode': 0,
+                'keyCode': ord(ch.upper()), 'repeatCount': 1, 'scanCode': 0,
+                'isExtended': False, 'keyStates': [0] * 256,
+            }
+            svc.handleRequest(msg)
+            time.sleep(0.07)
+        svc.clear()
+        time.sleep(0.30)
+        print('[timing] warmup done', flush=True)
+
     if args.cold_on:
         plan = [(seqs[0], 'normal')]
+    elif args.grid:
+        trigger_labels = {'hurt4_new', 'rescue_abbr', 'rescue_mixlast'}
+        grid_profiles = ['g_w0g0', 'g_w120g0', 'g_w0g40', 'g_w120g40', 'normal']
+        plan = [(s, p) for s in seqs if s['label'] in trigger_labels for p in grid_profiles]
     elif args.smoke:
         plan = []
         for s in seqs:
@@ -313,6 +498,27 @@ def main(argv=None):
             svc.options['segment_predict'] = 0
             svc.context = ''
             svc.last_commit = 0.0
+            probe['prefetch'] = None
+            ctx_t0 = None
+            initials_ready_ts = None
+
+            def sample_prefetch_arrival():
+                info = probe.get('prefetch')
+                if info is not None and info.get('arrival_ts') is None:
+                    try:
+                        if info['queue'].q.qsize() > 0:
+                            info['arrival_ts'] = time.perf_counter()
+                    except Exception:
+                        pass
+
+            def prefetch_waiting():
+                info = probe.get('prefetch')
+                if info is None:
+                    return False
+                try:
+                    return info['queue'].q.qsize() > 0
+                except Exception:
+                    return False
 
             # Activate the recent-context distribution if this sequence has context.
             prefetch_ms = 0.0
@@ -322,17 +528,23 @@ def main(argv=None):
                 svc.context = ctx
                 svc.last_commit = time.monotonic()
                 svc._ctx_ver += 1
-                t0 = time.perf_counter()
+                ctx_t0 = time.perf_counter()
                 svc._start_prefetch(ctx, svc._ctx_ver)
                 wait_s = PROFILES[prof]['wait'] if not args.smoke else 0.25
                 deadline = time.perf_counter() + wait_s
                 while time.perf_counter() < deadline:
+                    sample_prefetch_arrival()
                     svc._poll_prefetch()
                     if svc.initials:
+                        if initials_ready_ts is None:
+                            initials_ready_ts = time.perf_counter()
                         break
                     time.sleep(0.005)
+                sample_prefetch_arrival()
                 svc._poll_prefetch()
-                prefetch_ms = (time.perf_counter() - t0) * 1000.0
+                if svc.initials and initials_ready_ts is None:
+                    initials_ready_ts = time.perf_counter()
+                prefetch_ms = (time.perf_counter() - ctx_t0) * 1000.0
                 prefetch_ready = bool(svc.initials)
 
             cfg = PROFILES[prof]
@@ -358,11 +570,16 @@ def main(argv=None):
                     'charCode': 0, 'keyCode': kcode, 'repeatCount': 1,
                     'scanCode': 0, 'isExtended': False, 'keyStates': [0] * 256,
                 }
+                sample_prefetch_arrival()
+                initials_before = bool(svc.initials)
+                waiting_before = prefetch_waiting()
                 cur = {
                     'label': seq['label'], 'profile': prof, 'direct': direct,
                     'plan_idx': idx, 'key_i': key_i, 'kind': kind, 'target': seq['target'],
                     'fw_len': seq['fw_len'], 'full_code': seq['fully_code'],
                     'prefetch_ready': prefetch_ready, 'prefetch_ms': prefetch_ms,
+                    'initials_before': initials_before,
+                    'prefetch_waiting_before': waiting_before,
                     'spelling_submits': 0, 'spelling_returns': 0, 'spelling_timeouts': 0,
                     'dist_ready': 0, 'direct_pick_returned': 0, 'apply_calls': 0,
                     'direct_applied': 0, 'no_submit': 0,
@@ -376,12 +593,15 @@ def main(argv=None):
                     cur['exception'] = type(e).__name__
                 elapsed_ms = (time.perf_counter() - t_key) * 1000.0
                 probe['cur'] = None
+                sample_prefetch_arrival()
                 top1 = first_top_word(svc)
                 code_now = normalize(svc.code)
                 valid_key = bool(code_now) and seq['fully_code'].startswith(code_now)
                 hit = bool(top1) and lcp_len(top1, seq['target']) >= seq['fw_len']
                 usable = bool(top1) and seq['target'].startswith(top1)
                 lcp = lcp_len(top1, seq['target'])
+                if svc.initials and initials_ready_ts is None:
+                    initials_ready_ts = time.perf_counter()
                 key_row = dict(cur)
                 key_row.update({
                     'elapsed_ms': elapsed_ms, 'top1_len': len(top1), 'lcp': lcp,
@@ -391,6 +611,9 @@ def main(argv=None):
                     'direct_applicable': bool(incremental_decode.is_direct_first_token_code(code_now)),
                     'final_key': key_i == len(operations) - 1,
                     'code_len': len(code_now), 'valid_prefix': bool(valid_key),
+                    'initials_after': bool(svc.initials),
+                    'prefetch_waiting_after': prefetch_waiting(),
+                    't_from_ctx_ms': ((t_key - ctx_t0) * 1000.0) if ctx_t0 is not None else None,
                     'worker_get_sum_ms': sum(cur['worker_get_ms']),
                     'rime_sum_ms': sum(cur['rime_ms']),
                     'first_overall': False,
@@ -403,11 +626,33 @@ def main(argv=None):
                     time.sleep(0.30)
             # clean up composition
             svc.clear()
+            sample_prefetch_arrival()
+            info = probe.get('prefetch')
+            timeline = {}
+            if ctx_t0 is not None:
+                if info is not None:
+                    timeline['prefetch_submit_ms'] = (info['submit_ts'] - ctx_t0) * 1000.0
+                    timeline['prefetch_arrival_ms'] = (
+                        (info['arrival_ts'] - ctx_t0) * 1000.0 if info.get('arrival_ts') else None)
+                    timeline['prefetch_consumed_ms'] = (
+                        (info['consumed_ts'] - ctx_t0) * 1000.0 if info.get('consumed_ts') else None)
+                else:
+                    timeline['prefetch_submit_ms'] = None
+                    timeline['prefetch_arrival_ms'] = None
+                    timeline['prefetch_consumed_ms'] = None
+                timeline['initials_ready_ms'] = (
+                    (initials_ready_ts - ctx_t0) * 1000.0 if initials_ready_ts else None)
+                fa = [e['t_from_ctx_ms'] for e in run_events if e.get('direct_applicable')]
+                fd = [e['t_from_ctx_ms'] for e in run_events if e.get('direct_applied')]
+                timeline['first_applicable_ms'] = fa[0] if fa else None
+                timeline['first_direct_ms'] = fd[0] if fd else None
             runs.append({
                 'label': seq['label'], 'mode': seq['mode'], 'profile': prof, 'direct': direct,
                 'plan_idx': idx,
                 'prefetch_ready': prefetch_ready, 'prefetch_ms': prefetch_ms,
                 'run_ms': (time.perf_counter() - run_start) * 1000.0,
+                'prefetch_emitted': info is not None,
+                **timeline,
                 'events': run_events,
             })
             record_rows.extend(run_events)
@@ -434,6 +679,7 @@ def main(argv=None):
         n = len(rows)
         valid = [r for r in rows if r['valid_prefix']]
         final = [r for r in rows if r.get('final_key') and r['valid_prefix']]
+        app = [r for r in rows if r.get('direct_applicable')]
         lat = [r['elapsed_ms'] for r in rows]
         wlat = [r['worker_get_ms'][0] for r in rows if r['worker_get_ms']]
         return {
@@ -450,10 +696,24 @@ def main(argv=None):
             'spelling_returns': sum(r['spelling_returns'] for r in rows),
             'spelling_timeouts': sum(r['spelling_timeouts'] for r in rows),
             'dist_ready': sum(r['dist_ready'] for r in rows),
-            'direct_applicable_keys': sum(1 for r in rows if r.get('direct_applicable')),
+            'direct_applicable_keys': len(app),
             'direct_pick_returned': sum(r['direct_pick_returned'] for r in rows),
             'direct_applied': sum(r['direct_applied'] for r in rows),
             'no_submit': sum(r['no_submit'] for r in rows),
+            'app_initials_ready': sum(1 for r in app if r.get('initials_before')),
+            'app_dist_ready': sum(1 for r in app if r['dist_ready'] > 0),
+            'app_no_submit': sum(1 for r in app if r['spelling_submits'] == 0),
+            'app_no_submit_initials_ready': sum(
+                1 for r in app if r['spelling_submits'] == 0 and r.get('initials_before')),
+            'app_no_submit_reply_waiting': sum(
+                1 for r in app if r['spelling_submits'] == 0 and not r.get('initials_before')
+                and r.get('prefetch_waiting_before')),
+            'app_no_submit_still_unknown': sum(
+                1 for r in app if r['spelling_submits'] == 0 and not r.get('initials_before')
+                and not r.get('prefetch_waiting_before')),
+            'app_timeout_keys': sum(1 for r in app if r['spelling_timeouts'] > 0),
+            'app_submitted_no_pick': sum(
+                1 for r in app if r['spelling_submits'] > 0 and r['direct_pick_returned'] == 0),
             'lat_p50': qstats(lat, 50), 'lat_p95': qstats(lat, 95), 'lat_p99': qstats(lat, 99),
             'lat_max': max(lat) if lat else 0.0,
             'worker_p50': qstats(wlat, 50), 'worker_p95': qstats(wlat, 95),
@@ -475,6 +735,26 @@ def main(argv=None):
     for key in sorted(groups):
         s = summarize(groups[key])
         print(key, s)
+    print('\n=== prefetch timeline per run (median ms from context commit; runs with values) ===')
+    run_groups = defaultdict(list)
+    for r in runs:
+        run_groups[(r['label'], r['profile'], r['direct'])].append(r)
+
+    def med(vals):
+        vals = [v for v in vals if v is not None]
+        return round(statistics.median(vals), 2) if vals else None
+
+    for key in sorted(run_groups):
+        rs = run_groups[key]
+        print(key,
+              'emitted', sum(1 for r in rs if r.get('prefetch_emitted')),
+              'ready_at_start', sum(1 for r in rs if r.get('prefetch_ready')),
+              'submit_ms', med([r.get('prefetch_submit_ms') for r in rs]),
+              'arrival_ms', med([r.get('prefetch_arrival_ms') for r in rs]),
+              'consumed_ms', med([r.get('prefetch_consumed_ms') for r in rs]),
+              'initials_ms', med([r.get('initials_ready_ms') for r in rs]),
+              'first_applicable_ms', med([r.get('first_applicable_ms') for r in rs]),
+              'first_direct_ms', med([r.get('first_direct_ms') for r in rs]))
     print('\n=== first key vs warm (all toggles) ===')
     first_rows = [r for r in record_rows if r['first_overall']]
     warm_rows = [r for r in record_rows if not r['first_overall']]
@@ -503,6 +783,13 @@ def main(argv=None):
                 {'label': r['label'], 'mode': r['mode'], 'profile': r['profile'],
                  'direct': r['direct'], 'plan_idx': r['plan_idx'],
                  'prefetch_ready': r['prefetch_ready'],
+                 'prefetch_emitted': r.get('prefetch_emitted'),
+                 'prefetch_submit_ms': r.get('prefetch_submit_ms'),
+                 'prefetch_arrival_ms': r.get('prefetch_arrival_ms'),
+                 'prefetch_consumed_ms': r.get('prefetch_consumed_ms'),
+                 'initials_ready_ms': r.get('initials_ready_ms'),
+                 'first_applicable_ms': r.get('first_applicable_ms'),
+                 'first_direct_ms': r.get('first_direct_ms'),
                  'prefetch_ms': round(r['prefetch_ms'], 2), 'run_ms': round(r['run_ms'], 2),
                  'events': [
                      {k: v for k, v in e.items() if k not in ('target', 'full_code')}
