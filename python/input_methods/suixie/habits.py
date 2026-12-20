@@ -113,12 +113,12 @@ def ranked():
     vocab=vocabulary()
     return sorted(((w,c) for w,c in data.items() if w in vocab),key=lambda item:-item[1])
 
-def _valid_code_pair(code,word,hits):
+def _valid_code_pair(code,word,hits,min_hits=2):
     if not isinstance(code,str) or not (1<=len(code)<=24) or not (code.isascii() and code.isalpha() and code.islower()):
         return False
     if not isinstance(word,str) or not (1<=len(word)<=16) or not all('\u4e00'<=c<='\u9fff' for c in word) or _SENSITIVE.search(word):
         return False
-    return type(hits) is int and 2<=hits<=1000
+    return type(hits) is int and min_hits<=hits<=1000
 
 def code_counts(strict=False):
     try:
@@ -141,15 +141,15 @@ def code_counts(strict=False):
         if not isinstance(raw_key,str) or '\t' not in raw_key:
             continue
         code,word=raw_key.split('\t',1)
-        if _valid_code_pair(code,word,hits):
+        if _valid_code_pair(code,word,hits,min_hits=2):
             out.append((code,word,hits))
     out.sort(key=lambda item:(-item[2],item[0],item[1]))
     return out[:MAX_CODE_PREFS]
 
-def format_code_counts(mapping):
+def format_code_counts(mapping,min_hits=2):
     items=[]
     for (code,word),hits in (mapping or {}).items():
-        if _valid_code_pair(code,word,hits):
+        if _valid_code_pair(code,word,hits,min_hits=min_hits):
             items.append((code,word,hits))
     items.sort(key=lambda item:(-item[2],item[0],item[1]))
     payload={f'{code}\t{word}':hits for code,word,hits in items[:MAX_CODE_PREFS]}

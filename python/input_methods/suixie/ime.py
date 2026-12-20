@@ -5,7 +5,8 @@ from keycodes import VK_CONTROL,VK_MENU,VK_CAPITAL,VK_SHIFT,VK_TAB,VK_BACK,VK_ES
 from .rime_engine import session
 
 from .bridge import Bridge
-from . import habits,rerank,en_dict,sentence_capture,shadow_eval,user_words,personal_vocab
+from .growing_page import GrowingPage, sentence_segments, native_refresh
+from . import habits,rerank,en_dict,sentence_capture,shadow_eval,user_words,incremental_decode,personal_vocab
 from .paths import resolve_root
 from collections import OrderedDict
 import ctypes,queue,time,json,sys,threading
@@ -311,7 +312,7 @@ class _HabitsWriter(_CoalescedWriter):
 
 
 class _CodePrefsWriter(_CoalescedWriter):
-    """Background coalescing writer for repeated (code, word) preferences (>=2 hits)."""
+    """Background coalescing writer for (code, word) preferences (>=2 hits)."""
 
     def _target(self):
         return personal_vocab.FILE if habits._use_unified_code() else habits.CODE_FILE
@@ -328,7 +329,10 @@ class _CodePrefsWriter(_CoalescedWriter):
 
     def _build_payload(self,target,batch):
         if target==personal_vocab.FILE and habits._use_unified_code():
-            valid_batch={k:h for k,h in batch.items() if habits._valid_code_pair(k[0],k[1],h)}
+            valid_batch={
+                k:h for k,h in batch.items()
+                if habits._valid_code_pair(k[0],k[1],h,min_hits=2)
+            }
             if not valid_batch:
                 return None
             def _apply():
@@ -338,7 +342,7 @@ class _CodePrefsWriter(_CoalescedWriter):
                     for rk,h in cp.items():
                         if '\t' in rk:
                             c,w=rk.split('\t',1)
-                            if habits._valid_code_pair(c,w,h):
+                            if habits._valid_code_pair(c,w,h,min_hits=2):
                                 merged[(c,w)]=h
                     for (c,w),h in valid_batch.items():
                         if h>merged.get((c,w),0):
@@ -362,6 +366,127 @@ class _CodePrefsWriter(_CoalescedWriter):
         if not merged:
             return None
         return habits.format_code_counts(merged),clean_legacy
+
+
+class _UnifiedLearningWriter(_CoalescedWriter):
+    """Single coalesced background writer merging counts, code_prefs, and phrases
+    into ONE cross-process locked personal_vocab.update() call per flush."""
+
+    def __init__(self,before_flush=None):
+        super().__init__(before_flush=before_flush)
+        self._pending_counts={}
+        self._pending_code={}
+        self._pending_phrases=[]
+        self.latest_vocab=None
+
+    def _target(self):
+        return personal_vocab.FILE
+
+    def invalidate(self):
+        with self._lock:
+            self._pending.clear()
+            self._pending_counts.clear()
+            self._pending_code.clear()
+            self._pending_phrases.clear()
+            self.latest_vocab=None
+            self._gen+=1
+            self._written.clear()
+            self._cv.notify_all()
+
+    def enqueue_commit(self,word,code='',hits=0,phrase_word='',word_codes=None):
+        with self._lock:
+            if word and len(word)>=2 and not word_codes:
+                self._pending_counts[word]=self._pending_counts.get(word,0)+1
+                self._pending['_']=1
+            key_word=word.lstrip() if word else ''
+            if code and key_word and all('\u4e00'<=c<='\u9fff' for c in key_word) and hits>=2:
+                key=(code,key_word)
+                prev=self._pending_code.get(key,0)
+                if hits>prev:
+                    self._pending_code[key]=min(1000,int(hits))
+                self._pending['_']=1
+            pw=phrase_word or ''
+            if pw:
+                if (pw.isascii() and pw.isalpha() and 3<=len(pw)<=32) or (2<=len(pw)<=12 and all('\u4e00'<=c<='\u9fff' for c in pw)):
+                    self._pending_phrases.append((pw,word_codes))
+                    self._pending['_']=1
+            if self._pending:
+                self._ensure_thread()
+                self._cv.notify_all()
+
+    def enqueue_phrase(self,word):
+        if not word:
+            return
+        self.enqueue_commit('',phrase_word=word)
+
+    def _build_payload(self,target,batch):
+        with self._lock:
+            generation=self._gen
+            counts_batch=dict(self._pending_counts)
+            code_batch=dict(self._pending_code)
+            phrase_batch=list(self._pending_phrases)
+            self._pending_counts.clear()
+            self._pending_code.clear()
+            self._pending_phrases.clear()
+        if not counts_batch and not code_batch and not phrase_batch:
+            return None
+
+        # Filter outside the cross-process lock to minimize lock hold time.
+        vocab=habits.vocabulary() if counts_batch or any(not codes for _,codes in phrase_batch) else set()
+        count_deltas={w:c for w,c in counts_batch.items() if w in vocab}
+        valid_code={
+            k:h for k,h in code_batch.items()
+            if habits._valid_code_pair(k[0],k[1],h,min_hits=2)
+        }
+        phrase_words=[]
+        coded_words=[]
+        for pw,codes in phrase_batch:
+            if codes:
+                coded_words.append((pw,codes))
+                continue
+            if pw.isascii() and pw.isalpha():
+                phrase_words.extend(completions.filter_phrase_words(pw,include_zh=False))
+            else:
+                phrase_words.extend(completions.filter_phrase_words(pw,include_zh=True,known_zh=vocab))
+
+        if not count_deltas and not valid_code and not phrase_words and not coded_words:
+            return None
+
+        def _apply():
+            def _up(store):
+                changed=False
+                if count_deltas:
+                    cnt=store['counts']
+                    for w,c in count_deltas.items():
+                        cnt[w]=min(cnt.get(w,0)+c,1000000)
+                    changed=True
+                if valid_code:
+                    cp=store['code_prefs']
+                    merged={}
+                    for rk,h in cp.items():
+                        if '\t' in rk:
+                            c,w=rk.split('\t',1)
+                            if habits._valid_code_pair(c,w,h,min_hits=2):
+                                merged[(c,w)]=h
+                    for (c,w),h in valid_code.items():
+                        if h>merged.get((c,w),0):
+                            merged[(c,w)]=min(1000,int(h))
+                    items=sorted(merged.items(),key=lambda kv:(-kv[1],kv[0][0],kv[0][1]))[:habits.MAX_CODE_PREFS]
+                    store['code_prefs']={f'{c}\t{w}':h for (c,w),h in items}
+                    changed=True
+                for word,codes in coded_words:
+                    personal_vocab.learn_coded_word(store,word,codes)
+                    changed=True
+                if phrase_words:
+                    _,pchanged=completions.apply_phrases_to_store(store,phrase_words)
+                    changed=changed or pchanged
+                return changed
+            updated=personal_vocab.update(_up,upgrade=True)
+            if phrase_words or coded_words:
+                with self._lock:
+                    if generation==self._gen:
+                        self.latest_vocab=updated
+        return _apply,True
 
 PUNCT={',':'，','.':'。','?':'？','!':'！',':':'：',';':'；','(':'（',')':'）',
        '[':'【',']':'】','<':'《','>':'》','\\':'、','^':'……','_':'——'}
@@ -415,6 +540,7 @@ class SuixieTextService(TextService):
         self._habits_restored=False
         self._habits=_HabitsWriter(before_flush=self._flush_pending_disk_commit)
         self._code_prefs=_CodePrefsWriter(before_flush=self._flush_pending_disk_commit)
+        self._learning=_UnifiedLearningWriter(before_flush=self._flush_pending_disk_commit)
         self._restore_lock=threading.Lock()
         self._restore_gen=0
         self._restore_pending=None
@@ -437,6 +563,133 @@ class SuixieTextService(TextService):
         self._last_ai_items=None
         self._last_syllable=False
         self._hidden_ime_hwnds=[]
+        self._inc_meta={}
+        self._inc_cache=incremental_decode.PrefixCache()
+        self._selection_frozen=False
+        self._growing=None
+        self._rime_page_size=5
+        self._rime_cur_page=0
+        self._last_base_scored=None
+        self._last_base_code=''
+        self._last_mlp_page=None
+        self._reset_paging_cache()
+
+    def _reset_paging_cache(self):
+        self._disp_page_idx=0
+        self._disp_pages=[]
+        self._page0_seen=set()
+        self._paging_seen=set()
+        self._rime_scan_page=-1
+        self._rime_scan_done=False
+        self._rime_refill=[]
+        self._rime_last_scanned_words=()
+        self._cur_page_refs=None
+        self._cur_page_is_paged=False
+
+    def _snapshot_page0(self,raw_words):
+        plain=[item[0] if isinstance(item,list) else item for item in raw_words]
+        refs=[]
+        for w in plain:
+            if self._inc_meta.get(w,{}).get('depth'):
+                refs.append(('ai',w))
+            elif self.rime_page and w in self.rime_page:
+                refs.append(('rime',0,self.rime_page.index(w)))
+            elif self.initial_menu:
+                refs.append(('ai',w))
+            else:
+                refs.append(('rime',0,len(refs)))
+        self._disp_pages=[{
+            'raw':list(raw_words),
+            'words':plain,
+            'refs':refs,
+            'ai_items':self._last_ai_items,
+            'syllable':self._last_syllable,
+            'inc_meta':dict(self._inc_meta),
+            'initial_menu':self.initial_menu,
+            'native_indices':list(self.native_indices),
+        }]
+        self._disp_page_idx=0
+        self._page0_seen=set(plain)
+        self._paging_seen=set(plain)
+        self._rime_scan_page=-1
+        self._rime_scan_done=False
+        self._rime_refill=[]
+        self._rime_last_scanned_words=()
+        self._cur_page_refs=refs
+        self._cur_page_is_paged=False
+
+    def _goto_rime_page(self,target_page,mode,psize,learn_on):
+        while self._rime_cur_page<target_page:
+            self.rime.step(0xff56,mode,psize,learn_on)
+            self._rime_cur_page+=1
+        while self._rime_cur_page>target_page:
+            self.rime.step(0xff55,mode,psize,learn_on)
+            self._rime_cur_page-=1
+
+    def _selected_ref(self,vis_idx):
+        refs=self._cur_page_refs
+        if refs is not None and 0<=vis_idx<len(refs):
+            return refs[vis_idx]
+        if self.initial_menu and 0<=vis_idx<len(self.native_indices):
+            ni=self.native_indices[vis_idx]
+            if ni is None:
+                return ('ai',self.words[vis_idx]) if 0<=vis_idx<len(self.words) else None
+            psize=max(1,min(8,int(getattr(self,'_rime_page_size',self.options.get('count',5)))))
+            return ('rime',ni//psize,ni%psize)
+        return None
+
+    def _advance_display_page(self,mode,psize,learn_on):
+        nxt=self._disp_page_idx+1
+        if nxt<len(self._disp_pages):
+            self._disp_page_idx=nxt
+            return
+        if self._rime_scan_page==-1:
+            self._rime_scan_page=0
+            self._rime_last_scanned_words=tuple(self.rime_page or ())
+            for li,w in enumerate(self.rime_page or ()):
+                if w not in self._paging_seen:
+                    self._paging_seen.add(w)
+                    self._rime_refill.append((w,0,li))
+        while len(self._rime_refill)<psize and not self._rime_scan_done:
+            self._goto_rime_page(self._rime_scan_page,mode,psize,learn_on)
+            c_txt,_,np_words=self.rime.step(0xff56,mode,psize,learn_on)
+            if c_txt or not np_words or tuple(np_words)==self._rime_last_scanned_words:
+                self._rime_scan_done=True
+                break
+            self._rime_scan_page+=1
+            self._rime_cur_page=self._rime_scan_page
+            self._rime_last_scanned_words=tuple(np_words)
+            for li,w in enumerate(np_words):
+                if w not in self._paging_seen:
+                    self._paging_seen.add(w)
+                    self._rime_refill.append((w,self._rime_scan_page,li))
+        if not self._rime_refill:
+            return
+        batch=self._rime_refill[:psize]
+        self._rime_refill=self._rime_refill[psize:]
+        words=[item[0] for item in batch]
+        refs=[('rime',item[1],item[2]) for item in batch]
+        self._disp_pages.append({
+            'raw':words,
+            'words':words,
+            'refs':refs,
+            'ai_items':None,
+            'syllable':False,
+            'inc_meta':{},
+            'initial_menu':False,
+            'native_indices':[None]*len(words),
+        })
+        self._disp_page_idx=nxt
+
+    def _apply_disp_page(self,page_rec):
+        self._last_ai_items=page_rec['ai_items']
+        self._last_syllable=page_rec['syllable']
+        self._inc_meta=dict(page_rec['inc_meta'])
+        self._cur_page_refs=page_rec['refs']
+        self._cur_page_is_paged=(self._disp_page_idx>0)
+        self.display(page_rec['raw'],_shadow_paging=True)
+        self.initial_menu=page_rec['initial_menu']
+        self.native_indices=list(page_rec['native_indices'])
 
     def _flush_pending_disk_commit(self):
         op=self._pending_disk_commit
@@ -444,6 +697,16 @@ class SuixieTextService(TextService):
         if op is None or not self.options.get('learning',0):
             return
         code,word,hits=op['code'],op['word'],op['hits']
+        word_codes=op.get('word_codes')
+        if word_codes:
+            word=word.lstrip()
+            self.memory.register_user_word(word,word_codes)
+            self.memory.staged_word=None
+        if habits._use_unified_counts() and habits._use_unified_code() and completions._use_unified():
+            self._learning.enqueue_commit(
+                word,code=code,hits=hits,phrase_word=word,word_codes=word_codes
+            )
+            return
         key_word=word.lstrip()
         if code and key_word and all('\u4e00'<=c<='\u9fff' for c in key_word) and hits>=2:
             self._code_prefs.enqueue(code,key_word,hits)
@@ -455,6 +718,14 @@ class SuixieTextService(TextService):
         if self.client is not None and self.options.get('ai',1):
             if _worker is None: _worker=Bridge()
             self.predict=_worker
+
+    def _refresh_silent_context(self):
+        # Literal edits have no candidate popup to refresh the distribution on key-up.
+        self._ctx_ver+=1
+        self.initials={}
+        self._prefetch=None
+        self._need_ready_prefetch=bool(self.context and self.options.get('ai',1))
+        self._maybe_recover_prefetch()
 
     def _maybe_recover_prefetch(self):
         if not self._need_ready_prefetch:
@@ -471,6 +742,9 @@ class SuixieTextService(TextService):
 
     def _start_prefetch(self,context,ver):
         if not context or not self.options.get('ai',1):
+            return
+        # Reuse an in-flight prefetch for the same context generation.
+        if self._prefetch is not None and self._prefetch[0]==ver:
             return
         if not isinstance(self.predict,Bridge) or not self.predict.ready.is_set():
             return
@@ -578,7 +852,8 @@ class SuixieTextService(TextService):
                 if src.stat().st_size<=2:
                     cleared=True
             except OSError:
-                cleared=True
+                # Transient stat failure (e.g. antivirus/replace lock) must never trigger destructive clear.
+                return had_file,False
         return present,cleared
 
     def _invalidate_restore(self):
@@ -619,10 +894,12 @@ class SuixieTextService(TextService):
             self._last_commit_op=None
             self._habits.invalidate()
             self._code_prefs.invalidate()
+            self._learning.invalidate()
             self._invalidate_restore()
             self.memory.clear()
-            self._user_words.clear()
-            self._shadow.clear_all()
+            self._user_words=user_words.UserWordStore()
+            # Never cascade-delete user_words / shadow_events.jsonl / ranker_weights.json on
+            # missing or empty habits/personal_vocab files; only explicit user clear actions may delete them.
             self._habits_restored=False
             self._habits_present=False
             self._code_prefs_present=False
@@ -668,6 +945,10 @@ class SuixieTextService(TextService):
 
     def sync(self,force=False):
         self._sync_habits()
+        latest=self._learning.latest_vocab
+        if latest is not None and latest is not self._user_words._store and self.options.get('learning',0):
+            self._user_words._store=latest
+            self.memory.index_personal_words(latest)
         prev_learning=bool(self.options.get('learning',0))
         changed=False
         try:
@@ -690,9 +971,12 @@ class SuixieTextService(TextService):
             self._last_commit_op=None
             self._habits.invalidate()
             self._code_prefs.invalidate()
+            self._learning.invalidate()
             self._invalidate_restore()
             self._habits_restored=False
         if opt('learning',0):
+            if not prev_learning or force:
+                self._user_words.load()
             self._user_words.sync_to_memory(self.memory)
         else:
             self.memory.clear_user_words()
@@ -719,9 +1003,33 @@ class SuixieTextService(TextService):
         else:
             self._ensure_worker()
 
+    _backup_lock=threading.Lock()
+    _backup_scheduler=None
+
+    @classmethod
+    def _ensure_daily_backup(cls):
+        """Start process-singleton daily background backup ONLY on the real data root."""
+        if habits.FILE.parent!=_ROOT:
+            return None
+        with cls._backup_lock:
+            if cls._backup_scheduler is not None:
+                return cls._backup_scheduler
+            try:
+                root_str=str(_ROOT)
+                if root_str not in sys.path:
+                    sys.path.insert(0,root_str)
+                import local_backup
+                sched=local_backup.DailyBackupScheduler(_ROOT)
+                sched.start()
+                cls._backup_scheduler=sched
+            except Exception:
+                return None
+            return cls._backup_scheduler
+
     def onActivate(self):
         self._active=True
         self.sync(True)
+        self._ensure_daily_backup()
         # Start the 64-bit AI worker early (when AI is enabled) so it overlaps with Rime init.
         self._ensure_worker()
         # Load once during activation, before the first spelling hits the scorer.
@@ -732,10 +1040,67 @@ class SuixieTextService(TextService):
         if self.options.get("learning"):
             self._restore_habits()
 
+    def _merge_incremental(self, base_words, inc_cands, count):
+        """Merge base and incremental candidates via shared unlocked scoring (rank_with_first_token).
+
+        No source is locked to slot 0: high-confidence AI opening candidates can win #1
+        directly while keeping metadata for partial commit & remaining-code preservation.
+        """
+        self._inc_meta={}
+        inc_map={}
+        for item in (inc_cands or ()):
+            if isinstance(item,dict):
+                iw=(item.get('text') or '').lstrip()
+                if iw and iw not in inc_map:
+                    inc_map[iw]=item
+        norm_code=self.code.lower().replace(' ','').replace("'",'')
+        total_len=len(norm_code)
+        use_cached_base=bool(getattr(self,'_last_base_scored',None) and getattr(self,'_last_base_code','')==norm_code)
+        if use_cached_base:
+            base_items=list(self._last_base_scored)
+        else:
+            base_items=[]
+            for idx,bw in enumerate(base_words or ()):
+                if isinstance(bw,list):
+                    w=(bw[0] or '').lstrip()
+                    ap=bw[1] if len(bw)>1 and isinstance(bw[1],(int,float)) else None
+                else:
+                    w=(bw or '').lstrip()
+                    ap=None
+                if not w:
+                    continue
+                base_items.append({
+                    'text': w,
+                    'base_score': 1.0 - 0.1 * idx,
+                    'source': 'base_ai' if ap is not None else 'base',
+                    'consumed_len': total_len,
+                    'full_cover': bool(total_len > 0),
+                    'ai_prob': ap,
+                })
+        rank_mode=str(self.options.get('first_token_rank_mode','B')).upper()
+        p_scale=float(self.options.get('partial_bonus_scale',1.0))
+        max_gap=self.options.get('max_top2_gap',None)
+        ranked=incremental_decode.rank_with_first_token(
+            base_items, inc_cands, mode=rank_mode, count=count, total_code_len=total_len,
+            partial_bonus_scale=p_scale, max_top2_gap=max_gap,
+        )
+        out=[]
+        for r in ranked:
+            w=r['text']
+            if w in inc_map:
+                self._inc_meta[w]=inc_map[w]
+            elif r.get('consumed_len',0)>0 and not r.get('full_cover',True):
+                self._inc_meta[w]=r
+            ap=r.get('ai_prob')
+            out.append([w, ap] if ap is not None else w)
+        return out
+
     def mixed_candidates(self,items,syllable=False):
         # Keep native indices for Rime's partial conversions and learning.
         self._last_ai_items=items
         self._last_syllable=bool(syllable)
+        self._last_base_scored=None
+        self._last_base_code=''
         page=self.rime_page
         if not rerank.ENABLED or not self.options.get('rerank',1):
             if not items or not page: return items or page
@@ -753,6 +1118,7 @@ class SuixieTextService(TextService):
         ctx=self.context if recent else ''
         count=self.options.get('count',5)
         learning_on=bool(self.options.get('learning',0))
+        self._last_mlp_page=None
         if self.options.get('mlp_rerank',1) and not self.eng_mode and self._shadow.offline.loaded:
             try:
                 u_cands,meta=shadow_eval.build_raw_union(
@@ -771,28 +1137,77 @@ class SuixieTextService(TextService):
                                 k=it[0].lstrip()
                                 if k and k not in ai_map:
                                     ai_map[k]=(it[0],it[1])
+                        rime_rank_map={w.lstrip():i for i,w in enumerate(page or ()) if w and w.lstrip()}
+                        self._last_base_scored=[
+                            {
+                                'text': w,
+                                'base_score': float(sc),
+                                'source': 'base_ai' if w in ai_map else 'base',
+                                'consumed_len': len(code),
+                                'full_cover': bool(len(code) > 0),
+                                'ai_prob': ai_map[w][1] if w in ai_map else None,
+                                'rime_rank': rime_rank_map.get(w),
+                            }
+                            for w, sc in zip(u_cands, scores)
+                        ]
+                        self._last_base_code=code
+                        self._last_mlp_page={
+                            'raw_code': self.code,
+                            'norm_code': code,
+                            'u_cands': u_cands,
+                            'u_feats': u_feats,
+                            'mlp_scores': scores,
+                            'meta': meta,
+                        }
                         return [[ai_map[w][0],ai_map[w][1]] if w in ai_map else w for w in top_words]
             except Exception:
+                self._last_mlp_page=None
                 pass
         return rerank.rerank(items,page,code=code,syllable=syllable,count=count,
                              context=ctx,memory=self.memory,learning_on=learning_on,
                              dynamic=bool(rerank.DYNAMIC_ENABLED and self.options.get('dynamic_rerank',1)),
                              preedit=self.code)
 
-    def display(self,words,_shadow_paging=False):
+    def _stop_growth(self):
+        page=self._growing
+        if page is None:
+            return
+        self._growing=None
+        page.stop()
+
+    def _append_ready(self):
+        page=self._growing
+        snapshot=page.snapshot
+        rows,meta=snapshot
+        if snapshot is not page.visible:
+            self._inc_meta.update(meta)
+            self.display(rows,_append=True)
+            page.visible=snapshot
+
+    def _begin_growth(self,words,context,segments):
+        page=GrowingPage(words,segments,context,self._rime_page_size)
+        self._growing=page
+        self.display(page.snapshot[0])
+        page.notify=native_refresh(page)
+        page.start(self.predict)
+
+    def display(self,words,_shadow_paging=False,_append=False):
         words=words[:self.options.get('count',5)]
         self.words=[item[0] if isinstance(item,list) else item for item in words]
         self.index=0
-        self.setCompositionString(self.code)
-        self.setCompositionCursor(len(self.code))
+        if not _append:
+            self.setCompositionString(self.code)
+            self.setCompositionCursor(len(self.code))
         labels=list(self.words)
         has_ai=any(isinstance(w,list) for w in words)
         # A reranked page can contain native entries or recalled personal entries.
         reordered=bool(self.rime_page and self.words!=self.rime_page[:len(words)])
-        self.initial_menu=bool(self.code and (has_ai or reordered or self.eng_mode or not self.rime_page))
+        self.initial_menu=bool(self.code and (has_ai or self._inc_meta or reordered or self.eng_mode or not self.rime_page))
         self.native_indices=[self.rime_page.index(w[0] if isinstance(w,list) else w)
                              if self.initial_menu and (w[0] if isinstance(w,list) else w) in self.rime_page
                              else None for w in words]
+        precomp=None if _shadow_paging else self._last_mlp_page
+        self._last_mlp_page=None
         if self.code and self.words and self._shadow.enabled:
             now=time.monotonic()
             ctx=self.context if now-self.last_commit<CONTEXT_TIMEOUT else ''
@@ -800,18 +1215,30 @@ class SuixieTextService(TextService):
                 self.code,self.words,self._last_ai_items,self.rime_page,
                 self._last_syllable,ctx,self.memory,now,
                 eng_mode=self.eng_mode,is_paging=_shadow_paging,
+                precomputed=precomp,
             )
         if self.options.get('probability',1):
             for i,item in enumerate(words):
                 if isinstance(item,list):
                     p=item[1]
                     labels[i]+='   '+(p if isinstance(p,str) else f'{p:.3%}' if self.initial_menu and p<.01 else f'{p:.1%}')
-        if labels and (not self.code or has_ai):
-            first=next((i for i,w in enumerate(words) if isinstance(w,list)),0)
-            labels[first]+='    · AI'
+        for i,item in enumerate(words):
+            if isinstance(item,list) and len(item)>1 and isinstance(item[1],(int,float)):
+                labels[i]+='    · AI'
+                break
+        if _append:
+            shown=len(self._growing.visible[0])
+            labels[:shown]=self.candidateList[:shown]
+        if self._growing:
+            # Reserve the native page height without creating selectable words.
+            page=self._growing
+            pending='　' if page.done.is_set() and words==page.snapshot[0] else '…'
+            labels.extend([pending]*(page.limit-len(labels)))
         self.setCandidateList(labels)
         self.setCandidateCursor(0)
         self.setShowCandidates(bool(self.words))
+        if self.code and not _shadow_paging:
+            self._snapshot_page0(words)
         if self.words and self._hidden_ime_hwnds:
             hwnds=self._hidden_ime_hwnds
             self._hidden_ime_hwnds=[]
@@ -842,6 +1269,7 @@ class SuixieTextService(TextService):
         return True
 
     def clear(self):
+        self._stop_growth()
         self._popup_gen+=1
         _mouse_watcher.unwatch(self)
         self._mouse_dismissed=False
@@ -860,6 +1288,14 @@ class SuixieTextService(TextService):
         self.rime_page=[]
         self._last_ai_items=None
         self._last_syllable=False
+        self._inc_meta={}
+        self._selection_frozen=False
+        self._rime_cur_page=0
+        self._last_base_scored=None
+        self._last_base_code=''
+        self._last_mlp_page=None
+        self._reset_paging_cache()
+        self._inc_cache.invalidate_context()
         self._shadow.abort_composition()
         self.display([])
 
@@ -913,6 +1349,9 @@ class SuixieTextService(TextService):
         self.display(out[:count])
 
     def _learn_committed(self,word):
+        if completions._use_unified():
+            self._learning.enqueue_phrase(word)
+            return
         if word.isascii() and word.isalpha() and 3<=len(word)<=32:
             threading.Thread(target=completions.learn_phrases,args=(word,),daemon=True).start()
         elif 2<=len(word)<=12 and all('\u4e00'<=c<='\u9fff' for c in word):
@@ -975,12 +1414,14 @@ class SuixieTextService(TextService):
         self.flush_sentence(use_uia=False)
         self._habits.close()
         self._code_prefs.close()
+        self._learning.close()
         self.clear()
         if self.rime:
             self.rime.close()
             self.rime=None
 
     def onCompositionTerminated(self,forced):
+        self._stop_growth()
         super().onCompositionTerminated(forced)
         # A normal end follows commitString. Keep the next-word menu alive.
         if forced:
@@ -1002,6 +1443,8 @@ class SuixieTextService(TextService):
         k=e.keyCode
         modified=any(e.isKeyDown(v) for v in (VK_CONTROL,VK_MENU,VK_SHIFT,91,92)) or e.isKeyToggled(VK_CAPITAL)
         if self.client is not None and not self.keyboardOpen: return False
+        if self._growing and 49<=k<=56 and not modified:
+            return True
         if k in (VK_SHIFT,0xa0,0xa1): return False
         if not any(e.isKeyDown(v) for v in (VK_CONTROL,VK_MENU,91,92)):
             if 65<=k<=90 and e.isKeyDown(VK_SHIFT) and not e.isKeyToggled(VK_CAPITAL):
@@ -1015,8 +1458,14 @@ class SuixieTextService(TextService):
                     if ch in PUNCT or ch in QUOTES or self.words or self.pending or self.code:
                         return True
                     self.after_number=ch.isdigit()
-                    self.context=''
-                    self._need_ready_prefetch=False
+                    if ch.isdigit() and self.options.get('ai',1):
+                        now=time.monotonic()
+                        prefix=self.context if now-self.last_commit<CONTEXT_TIMEOUT else ''
+                        self.context=(prefix+ch)[-self.options.get('context',128):]
+                        self.last_commit=now
+                    else:
+                        self.context=''
+                    self._refresh_silent_context()
                     self._flush_pending_disk_commit()
                     self._last_commit_op=None
                     self.append_sentence(ch)
@@ -1047,7 +1496,9 @@ class SuixieTextService(TextService):
                 self._evidence.record_backspace()
                 self.sentence=self._evidence.fallback_text
                 self.sentence_time=self._evidence.last_time
-                if self.context:
+                if time.monotonic()-self.last_commit>=CONTEXT_TIMEOUT:
+                    self.context=''
+                elif self.context:
                     self.context=self.context[:-1]
                     self.last_commit=time.monotonic()
                 op=self._last_commit_op
@@ -1056,6 +1507,14 @@ class SuixieTextService(TextService):
                         op['remaining']-=1
                         if op['remaining']==0:
                             op['undone']=True
+                            self._pending_disk_commit=None
+                            self.memory.staged_word=None
+                            if not op.get('mem_undone'):
+                                self.memory.unrecord(
+                                    op['code'],op['word'],op['prefix'],
+                                    delta=int(op.get('delta',1)),
+                                )
+                                op['mem_undone']=True
                     else:
                         self._flush_pending_disk_commit()
                         self._last_commit_op=None
@@ -1084,9 +1543,6 @@ class SuixieTextService(TextService):
                 self.context=''
             self.after_number=False
             self.pending=self.refresh_key=None
-            self._prefetch=None
-            self._need_ready_prefetch=False
-            self._ctx_ver+=1
             if self.words or self.showCandidates:
                 self.dismiss_key=k
                 self.words=[]
@@ -1094,14 +1550,20 @@ class SuixieTextService(TextService):
                 # so the key still passes through) instead of waiting for KeyUp, which may never
                 # arrive if the key sends a message or changes focus.
                 return True
+            self._refresh_silent_context()
         return False
 
     def filterKeyUp(self,e):
+        if self._growing and (e.keyCode==0xfc or 65<=e.keyCode<=90 or e.keyCode==VK_BACK):
+            return e.keyCode==0xfc or len(self._growing.snapshot[0])>len(self.words)
         if self.code: return False
         return e.keyCode==self.refresh_key or self.dismiss_key is not None
 
     def onKeyUp(self,e):
         if not self.filterKeyUp(e): return False
+        if self._growing:
+            self._append_ready()
+            return True
         if self.dismiss_key is not None:
             self.clear()
             return True
@@ -1124,19 +1586,28 @@ class SuixieTextService(TextService):
     def commit_literal(self,ch,k):
         # Commit any remaining Rime segments before punctuation in one TSF edit.
         text=''
-        if self.initial_menu and self.native_indices[self.index] is None:
+        ref=self._selected_ref(self.index) if self.code else None
+        if ref and ref[0]=='ai':
             text=self.words[self.index]
         elif self.code:
-            if self.initial_menu: self.index=self.native_indices[self.index]
+            psize=max(1,min(8,int(getattr(self,'_rime_page_size',self.options.get('count',5)))))
+            learn_on=bool(self.options.get('learning',0))
+            if ref and ref[0]=='rime':
+                _,target_page,local_idx=ref
+                self._goto_rime_page(target_page,self.options.get('mode',2),psize,learn_on)
+                self.index=local_idx
+            elif self.initial_menu:
+                self.index=self.native_indices[self.index]
             for _ in range(96):
                 if not self.words:
                     text=self.code.replace(' ','')
                     break
-                text,pre,words=self.rime.step(49+self.index,self.options.get('mode',2),self.options.get('count',5),bool(self.options.get('learning',0)))
+                text,pre,words=self.rime.step(49+self.index,self.options.get('mode',2),psize,learn_on)
                 if text: break
                 if not pre or pre==self.code:
                     text=self.code.replace(' ','')
                     break
+                self._rime_cur_page=0
                 self.code,self.words,self.index=pre,words,0
         is_decimal=k==110 or (self.after_number and not text and ch in '.,:')
         if ch in QUOTES:
@@ -1160,6 +1631,9 @@ class SuixieTextService(TextService):
         if self.options.get('ai',1):
             self.context=(prefix+text+out)[-self.options.get('context',128):]
             self.last_commit=now
+            if ch.isdigit() or is_decimal:
+                self._refresh_silent_context()
+                return True
             self._ctx_ver+=1
             # Mid-sentence punctuation (，、：；) pops up AI next-word predictions immediately;
             # sentence-ending punctuation and quotes silently prefetch initials without popping up.
@@ -1176,16 +1650,28 @@ class SuixieTextService(TextService):
         return True
 
     def onKeyDown(self,e):
+        shadow_eval.ONLINE.activity()
+        if self._shadow.online_revision != shadow_eval.ONLINE.revision:
+            self._shadow.online_revision = shadow_eval.ONLINE.revision
+            bundle = shadow_eval.ONLINE.ready
+            if bundle and self._shadow.online and self._shadow.enabled:
+                self._shadow.offline.__dict__.update(bundle.__dict__)
         dismiss=self.dismiss_key
         self.pending=self.refresh_key=self.dismiss_key=None
         k=e.keyCode
+        if self._growing:
+            if 49<=k<=56 and k-49>=len(self._growing.visible[0]):
+                return True
+            if k in (VK_UP,VK_DOWN,VK_TAB) and len(self.words)<len(self.candidateList):
+                self.setCandidateList(self.candidateList[:len(self.words)])
+            self._stop_growth()
         if not self.code and (k==VK_RETURN or dismiss is not None):
             saved_ctx=self.context if dismiss in (VK_BACK,VK_SPACE) else ''
             self.clear()
             if saved_ctx:
                 self.context=saved_ctx
                 self.last_commit=time.monotonic()
-                self._start_prefetch(self.context,self._ctx_ver)
+                self._refresh_silent_context()
             return False  # pass the original key through to the application
         mode=self.options.get('mode',2)
         ch=symbol(e)
@@ -1197,28 +1683,25 @@ class SuixieTextService(TextService):
             self.after_number=False
             if len(self.code)>=96: return True
             if self.code and not self.eng_mode:
-                if self.words:
-                    text=self.words[self.index]
-                    now=time.monotonic()
-                    prefix=self.context if now-self.last_commit<CONTEXT_TIMEOUT else ''
-                    self.clear()
-                    self.setCommitString(text)
-                    self.append_sentence(text)
-                    if self.options.get('learning',0):
-                        self._learn_committed(text)
-                    if self.options.get('ai',1):
-                        self.context=(prefix+text)[-self.options.get('context',128):]
-                        self.last_commit=now
-                else:
-                    if self.rime: self.rime.step('clear')
-                    self.code=self.code.replace(' ','').replace("'",'')
+                # Shift+letter continues the typed spelling, never accepts a prediction.
+                raw=self.code.replace(' ','').replace("'","")
+                context=self.context
+                self.clear()
+                self.context=context
+                self.code=raw
             self.eng_mode=True
             self.code+=chr(k)
             self._update_english_candidates()
             return True
         if 65<=k<=90 and e.isKeyToggled(VK_CAPITAL) and not any(e.isKeyDown(v) for v in (VK_CONTROL,VK_MENU,91,92)):
             upper=bool(e.isKeyDown(VK_SHIFT))^bool(e.isKeyToggled(VK_CAPITAL))
-            return self.commit_literal(chr(k) if upper else chr(k+32),k)
+            letter=chr(k) if upper else chr(k+32)
+            if self.code:
+                raw=self.code.replace(' ','').replace("'","")
+                self.clear()
+                self.setCommitString(raw+letter)
+                return True
+            return self.commit_literal(letter,k)
         self.after_number=False
         if self.eng_mode and (65<=k<=90 or k==VK_BACK):
             if k==VK_BACK:
@@ -1234,15 +1717,31 @@ class SuixieTextService(TextService):
         if 65<=k<=90 or k in (VK_BACK,0x21,0x22,0xbd,0xbb,0xde):
             if 65<=k<=90 and len(self.code)>=96: return True
             sym={VK_BACK:0xff08,0x21:0xff55,0x22:0xff56,0xbd:0xff55,0xbb:0xff56,0xde:39}.get(k,k+32)
-            if self.initial_menu and sym in (0xff55,0xff56) and self.rime_page:
-                self._last_ai_items=None
-                self._last_syllable=False
-                self.display(self.rime_page,_shadow_paging=True)
+            if sym in (0xff55,0xff56):
+                self._selection_frozen=True
+                psize=max(1,min(8,int(self.options.get('count',5))))
+                self._rime_page_size=psize
+                learn_on=bool(self.options.get('learning',0))
+                if self.code and not self.eng_mode and self._disp_pages:
+                    if sym==0xff55:
+                        if self._disp_page_idx>0:
+                            self._disp_page_idx-=1
+                    else:
+                        self._advance_display_page(mode,psize,learn_on)
+                    self._apply_disp_page(self._disp_pages[self._disp_page_idx])
+                    return True
                 return True
+            self._selection_frozen=False
+            self._inc_meta={}
             self._last_ai_items=None
             self._last_syllable=False
-            committed,self.code,words=self.rime.step(sym,mode,self.options.get('count',5),bool(self.options.get('learning',0)))
+            self._reset_paging_cache()
+            psize=max(1,min(8,int(self.options.get('count',5))))
+            self._rime_page_size=psize
+            committed,self.code,words=self.rime.step(sym,mode,psize,bool(self.options.get('learning',0)))
+            self._rime_cur_page=0
             self.rime_page=words
+            grow=False
             if (not committed and (65<=k<=90 or k==VK_BACK) and self.options.get('ai',1)):
                 now=time.monotonic()
                 code=self.code.lower().replace(' ','').replace("'",'')
@@ -1257,19 +1756,53 @@ class SuixieTextService(TextService):
                     words=self.mixed_candidates(self._merge_mt_cache(stage1_items,context,now))
                 elif (code.isascii() and code.isalpha() and isinstance(self.predict,Bridge)
                       and self.predict.ready.is_set() and (not context or self.initials)):
-                    job=self.predict.submit(dict(context=context,spelling=code,mode=mode,mixed=True,
-                                                 count=self.options.get('count',5),learning=int(bool(self.options.get('learning',0)))))
+                    ft_direct=bool(self.options.get('first_token_direct',0))
+                    ftg=bool(self.options.get('first_token_guide',0))
+                    seg=bool(self.options.get('segment_predict',0))
+                    req=dict(context=context,spelling=code,mode=mode,mixed=True,
+                             count=self.options.get('count',5),learning=int(bool(self.options.get('learning',0))))
+                    if (65<=k<=90 and len(code)>=2 and self.options.get('multitoken',1)
+                            and self.options.get('rerank',1) and not getattr(self.rime,'partial',False)):
+                        parts=self.code.lower().replace("'"," ").split()
+                        if not set(code).intersection('aeiouv'):
+                            parts=list(code)
+                        if 1<=len(parts)<=2:
+                            req['warm_segments']=parts
+                    if ft_direct and incremental_decode.is_direct_first_token_code(code, self.code):
+                        req['first_token_direct']=1
+                        req['preedit']=self.code
+                    if ftg or seg:
+                        req['first_token_guide']=int(ftg)
+                        req['segment_predict']=int(seg)
+                        req['rime_page']=list(self.rime_page or ())
+                    job=self.predict.submit(req)
                     try:
                         if job is not None:
                             result=job.get(timeout=.030)
                             if isinstance(result,dict):
                                 stage1_items=result['items']
                                 words=self.mixed_candidates(self._merge_mt_cache(stage1_items,context,now),result['syllable'])
+                                dp=result.get('direct_pick')
+                                if dp and not self._selection_frozen:
+                                    words,picked=incremental_decode.apply_first_token_direct(
+                                        code,words,[dp],count=self.options.get('count',5),preedit=self.code
+                                    )
+                                    if picked is not None:
+                                        self._inc_meta={picked['text'].lstrip():picked}
+                                inc=result.get('incremental')
+                                if inc and not self._selection_frozen:
+                                    ck=self._inc_cache.make_key(context,code,'',ftg,seg)
+                                    self._inc_cache.put(ck,inc)
+                                    words=self._merge_incremental(words,inc,self.options.get('count',5))
                             elif result:
                                 stage1_items=result
                                 words=result
                     except queue.Empty:
-                        pass
+                        if k==VK_BACK and (ftg or seg):
+                            ck=self._inc_cache.make_key(context,code,'',ftg,seg)
+                            cached_inc=self._inc_cache.get(ck)
+                            if cached_inc and not self._selection_frozen:
+                                words=self._merge_incremental(words,cached_inc,self.options.get('count',5))
                 if stage1_items is None and code.isascii() and code.isalpha():
                     cached_items=self._merge_mt_cache([],context,now) if context else []
                     if cached_items:
@@ -1277,7 +1810,11 @@ class SuixieTextService(TextService):
                         words=self.mixed_candidates(cached_items,syl)
                     elif len(code)>=2 and (not self.rime_page or en_dict.is_english_context(context) or rerank.is_rime_unsegmented(self.code) or (len(code)>=3 and en_dict.lookup_proper(code,limit=1,use_user=bool(self.options.get('learning',0))))):
                         words=self.mixed_candidates([])
-                if context and code.isascii() and code.isalpha() and self.rime_page:
+                segments=sentence_segments(self.code)
+                grow=(words and segments and psize>1 and self.options.get('multitoken',1)
+                      and self.options.get('rerank',1) and not getattr(self.rime,"partial",False)
+                      and isinstance(self.predict,Bridge) and self.predict.ready.is_set())
+                if not grow and context and code.isascii() and code.isalpha() and self.rime_page:
                     self._schedule_mt_scoring(context,code,stage1_items)
             elif not committed and (65<=k<=90 or k==VK_BACK):
                 code=self.code.lower().replace(' ','').replace("'",'')
@@ -1291,7 +1828,10 @@ class SuixieTextService(TextService):
                         proper_hits=en_dict.lookup_proper(code,limit=1,use_user=use_user)
                         if proper_hits and words:
                             words=([words[0]]+proper_hits+[w for w in words[1:] if w.lower() not in {p.lower() for p in proper_hits}])[:self.options.get('count',5)]
-            self.display(words,_shadow_paging=(sym in (0xff55,0xff56)))
+            if grow:
+                self._begin_growth(words,context,segments)
+            else:
+                self.display(words,_shadow_paging=(sym in (0xff55,0xff56)))
             if committed:
                 self.setCommitString(committed)
                 self.append_sentence(committed)
@@ -1300,6 +1840,7 @@ class SuixieTextService(TextService):
         elif k==VK_ESCAPE:
             self.clear()
         elif k in (VK_UP,VK_DOWN):
+            self._selection_frozen=True
             self.index=(self.index+(1 if k==VK_DOWN else -1))%len(self.words)
             self.setCandidateCursor(self.index)
         else:
@@ -1309,14 +1850,54 @@ class SuixieTextService(TextService):
             was_partial=bool(getattr(self.rime,'partial',False))
             typed_code=getattr(self.rime,'typed','')
             raw=k==VK_RETURN or not self.words
+            ref=self._selected_ref(vis_idx) if (not raw and self.code) else None
             if raw:
                 word=self.code.replace(' ','')
-            elif self.initial_menu and self.native_indices[idx] is None:
+            elif ref and ref[0]=='ai':
                 word=self.words[idx]
+                inc_meta=self._inc_meta.get(word.lstrip())
+                if inc_meta and 0<inc_meta.get('consumed_len',0)<len(commit_code):
+                    rem=commit_code[inc_meta['consumed_len']:]
+                    now=time.monotonic()
+                    prefix=self.context if now-self.last_commit<CONTEXT_TIMEOUT else ''
+                    self.clear()
+                    self.setCommitString(word)
+                    self.append_sentence(word)
+                    if self.options.get('ai',1):
+                        self.context=(prefix+word)[-self.options.get('context',128):]
+                        self.last_commit=now
+                        self._ctx_ver+=1
+                        # Start the next-context distribution immediately while the
+                        # remainder is still being replayed into Rime.
+                        self._prefetch=None
+                        if isinstance(self.predict,Bridge) and not self.predict.ready.is_set():
+                            self._need_ready_prefetch=True
+                        else:
+                            self._start_prefetch(self.context,self._ctx_ver)
+                    if self.rime and rem:
+                        self.rime.step('clear')
+                        self._reset_paging_cache()
+                        self._rime_cur_page=0
+                        rem_words=[]
+                        for ch in rem:
+                            _,self.code,rem_words=self.rime.step(ord(ch),mode,self.options.get('count',5),bool(self.options.get('learning',0)))
+                        self.rime_page=rem_words
+                        self.display(rem_words)
+                    return True
             elif self.code:
-                if self.initial_menu: idx=self.native_indices[idx]
-                word,pre,words=self.rime.step(49+idx,mode,self.options.get('count',5),bool(self.options.get('learning',0)))
+                psize=max(1,min(8,int(getattr(self,'_rime_page_size',self.options.get('count',5)))))
+                learn_on=bool(self.options.get('learning',0))
+                if ref and ref[0]=='rime':
+                    _,target_page,local_idx=ref
+                else:
+                    if self.initial_menu: idx=self.native_indices[idx]
+                    target_page=idx//psize
+                    local_idx=idx%psize
+                self._goto_rime_page(target_page,mode,psize,learn_on)
+                word,pre,words=self.rime.step(49+local_idx,mode,psize,learn_on)
                 if not word:
+                    self._reset_paging_cache()
+                    self._rime_cur_page=0
                     self.code=pre
                     self.rime_page=words
                     self._last_ai_items=None
@@ -1326,13 +1907,23 @@ class SuixieTextService(TextService):
             else:
                 word=self.words[idx]
             chosen=bool(not raw and self.client is not None)
+            beam_meta=self._inc_meta.get(word.lstrip(),{}) if chosen else {}
+            from_paged=bool(self._cur_page_is_paged or self._disp_page_idx>0)
+            is_paged_pick=bool(chosen and not was_partial and commit_code and word and from_paged)
+            commit_delta=2 if is_paged_pick else 1
             now=time.monotonic()
             prefix=self.context if now-self.last_commit<CONTEXT_TIMEOUT else ''
             if chosen and self.options.get('learning',0):
                 op=self._last_commit_op
                 is_undo_shadow=bool(op is not None and op['undone'] and commit_code and op['code']==commit_code and word!=op['word'])
+                if from_paged:
+                    pick_tier='paged'
+                elif vis_idx==0:
+                    pick_tier='top1'
+                else:
+                    pick_tier='home_other'
                 is_default_accept=bool(k==VK_SPACE and vis_idx==0)
-                self._shadow.record_commit(word,vis_idx,commit_code,is_default_accept,is_undo=is_undo_shadow)
+                self._shadow.record_commit(word,vis_idx,commit_code,is_default_accept,is_undo=is_undo_shadow,pick_tier=pick_tier)
             else:
                 self._shadow.abort_composition()
                 self._shadow.drop_undo_window()
@@ -1343,34 +1934,59 @@ class SuixieTextService(TextService):
                 op=self._last_commit_op
                 is_undo=bool(op is not None and op['undone'] and commit_code and op['code']==commit_code and word!=op['word'])
                 if is_undo:
-                    # Drop staged disk write for the accidental pick and undo its in-memory boosts.
+                    # Drop staged disk write for the accidental pick and ensure its in-memory boosts are undone.
                     self._pending_disk_commit=None
-                    self.memory.unrecord(op['code'],op['word'],op['prefix'])
+                    if not op.get('mem_undone'):
+                        self.memory.unrecord(
+                            op['code'],op['word'],op['prefix'],
+                            delta=int(op.get('delta',1)),
+                        )
+                        op['mem_undone']=True
                 else:
                     self._flush_pending_disk_commit()
-                self.memory.record(commit_code,word,prefix,now)
-                if was_partial:
-                    self._user_words.record_partial_commit(word,raw_code=typed_code,memory=self.memory)
+                key_word=word.lstrip()
+                self.memory.record(commit_code,word,prefix,now,delta=commit_delta)
+                word_codes=None
+                full_beam=(beam_meta.get('depth',0)>=2 and beam_meta.get('consumed_len')==len(commit_code))
+                if ((full_beam or was_partial) and user_words._is_zh_word(key_word)
+                        and completions.filter_phrase_words(key_word,include_zh=True)):
+                    # A completed Rime selection and a Beam selection share the undo window.
+                    word_codes=user_words.derive_codes(key_word,typed_code if was_partial else commit_code)
+                    if word_codes:
+                        self.memory.staged_word=(key_word,word_codes)
+                    self._user_words.reset_buffer()
+                elif was_partial:
+                    self._user_words.reset_buffer()
                 else:
                     self._user_words.record_segment(word,raw_code=commit_code,now=now,memory=self.memory,known_vocab=habits._vocab_cache)
-                self._last_commit_op=({'code':commit_code,'word':word,'prefix':prefix,'remaining':len(word),'undone':False}
-                                      if commit_code and word else None)
-                key_word=word.lstrip()
+                self._last_commit_op=({
+                    'code':commit_code,'word':word,'prefix':prefix,'remaining':len(word),'undone':False,'mem_undone':False,
+                    'delta':commit_delta,
+                } if commit_code and word else None)
                 rec=self.memory.entries.get((commit_code,key_word)) if (commit_code and key_word) else None
                 hits=rec[0] if rec is not None else 0
-                self._pending_disk_commit={'code':commit_code,'word':word,'hits':hits}
+                self._pending_disk_commit={
+                    'code':commit_code,'word':word,'hits':hits,
+                    'word_codes':word_codes,
+                }
             else:
                 self._flush_pending_disk_commit()
                 self._last_commit_op=None
                 if self.options.get('learning',0):
                     self._learn_committed(word)
-            if self.predict and not raw and self.options.get('ai',1):
+            keep_ctx_raw=bool(raw and k==VK_RETURN and commit_code and word)
+            if self.options.get('ai',1) and ((not raw and self.predict) or keep_ctx_raw):
                 self.context=(prefix+word)[-self.options.get('context',128):]
                 self.last_commit=now
                 self._ctx_ver+=1
                 self._prefetch=None
-                if isinstance(self.predict,Bridge) and not self.predict.ready.is_set():
+                if not self.predict:
+                    pass
+                elif isinstance(self.predict,Bridge) and not self.predict.ready.is_set():
                     self._need_ready_prefetch=True
+                elif keep_ctx_raw:
+                    # Keep context & silently prefetch initials without popping up associations.
+                    self._start_prefetch(self.context,self._ctx_ver)
                 else:
                     payload={'context':self.context} if isinstance(self.predict,Bridge) else self.context
                     self.pending=self.predict.submit(payload)

@@ -161,7 +161,8 @@ class Bridge:
                 _, _, stale_bg = self._bg_job
             self._next_id += 1
             self._bg_job = (self._next_id, payload, on_done)
-            self._bg_after = time.monotonic() + .080
+            delay = (.015 if payload.get('depth') == 2 else 0) if payload.get('sentence') else .080
+            self._bg_after = time.monotonic() + delay
             self._cv.notify_all()
         if stale_bg is not None:
             try: stale_bg({'scores': {}, 'cancelled': True})

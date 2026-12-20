@@ -8,7 +8,7 @@ Design goals:
   - Supports instant promotion for Rime partial-selection compositions (e.g. typing 'hajimi'
     and picking 哈+基+米 in one composition), and 2-hit promotion for consecutive short-gap
     segment inputs.
-  - Plaintext JSON storage (user_words.json), synced with learning toggle & clear action.
+  - Dynamic codes are a view of the common personal vocabulary.
 """
 import json
 import os
@@ -102,16 +102,21 @@ class UserWordStore:
         self._unified = (path is None)
         self.path = personal_vocab.FILE if self._unified else Path(path)
         self.words = {}  # word -> {'codes': [...], 'hits': int}
+        self._dirty_words = set()  # words added/updated locally since last save/clear
         self._seg_buf = []  # recent (word, raw_code, ts) for consecutive segment coining
         self._pending = {}  # candidate word -> hits before promotion
         self._loaded = False
+        self._store = None
 
     def load(self):
         self._loaded = True
+        self._store = None
         self.words = {}
+        self._dirty_words.clear()
         try:
             if self._unified:
-                data = personal_vocab.get_section('user_words')
+                self._store = personal_vocab.load()
+                data = self._store['user_words']
             else:
                 if not self.path.exists():
                     return
@@ -130,7 +135,50 @@ class UserWordStore:
     def save(self):
         try:
             if self._unified:
-                personal_vocab.set_section('user_words', dict(self.words))
+                dirty = set(self._dirty_words)
+                if not dirty:
+                    return
+                snapshot = {
+                    w: {'codes': list(self.words[w]['codes']), 'hits': int(self.words[w]['hits'])}
+                    for w in dirty if w in self.words
+                }
+                def _merge(store):
+                    uw = store.setdefault('user_words', {})
+                    changed = False
+                    for w, info in snapshot.items():
+                        if not _is_zh_word(w) or not isinstance(info, dict):
+                            continue
+                        codes = [c for c in info.get('codes', ()) if isinstance(c, str) and c.isascii() and c.isalpha() and 2 <= len(c) <= 24]
+                        hits = int(info.get('hits', 2)) if isinstance(info.get('hits', 2), int) else 2
+                        if not codes or hits < 1:
+                            continue
+                        prev = uw.get(w)
+                        if prev is None:
+                            uw[w] = {'codes': codes[:6], 'hits': min(1000, hits)}
+                            changed = True
+                        else:
+                            prev_codes = [c for c in prev.get('codes', ()) if isinstance(c, str) and c]
+                            merged_codes = list(dict.fromkeys(prev_codes + codes))[:6]
+                            prev_hits = int(prev.get('hits', 1)) if isinstance(prev.get('hits', 1), int) else 1
+                            merged_hits = min(1000, max(prev_hits, hits))
+                            if merged_codes != prev_codes or merged_hits != prev_hits:
+                                uw[w] = {'codes': merged_codes, 'hits': merged_hits}
+                                changed = True
+                    while len(uw) > MAX_WORDS:
+                        victim = min(uw.items(), key=lambda kv: kv[1].get('hits', 0))[0]
+                        del uw[victim]
+                        changed = True
+                    return changed
+                res = personal_vocab.update(_merge)
+                self._store = res
+                self._dirty_words.difference_update(dirty)
+                # Refresh local cache from merged disk state without resurrecting cleared words.
+                if isinstance(res.get('user_words'), dict):
+                    self.words = {
+                        w: {'codes': list(info['codes']), 'hits': int(info['hits'])}
+                        for w, info in res['user_words'].items()
+                        if _is_zh_word(w) and isinstance(info, dict) and info.get('codes')
+                    }
                 return
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix('.tmp')
@@ -140,7 +188,9 @@ class UserWordStore:
             pass
 
     def clear(self):
+        self._store = None
         self.words.clear()
+        self._dirty_words.clear()
         self._seg_buf.clear()
         self._pending.clear()
         self._loaded = False
@@ -162,6 +212,8 @@ class UserWordStore:
         if memory is None:
             return
         memory.clear_user_words()
+        if self._unified and self._store is not None:
+            memory.index_personal_words(self._store)
         for w, info in self.words.items():
             memory.register_user_word(w, info['codes'], hits=info['hits'])
 
@@ -183,6 +235,7 @@ class UserWordStore:
             rec['hits'] = min(1000, rec['hits'] + 1)
         if memory is not None:
             memory.register_user_word(word, self.words[word]['codes'], hits=self.words[word]['hits'])
+        self._dirty_words.add(word)
         self.save()
         return True
 

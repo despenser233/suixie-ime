@@ -72,7 +72,7 @@ def _load_user():
         return _USER_ENTRIES, _USER_KEYS
     entries = []
     if _use_unified_en():
-        for rank, w in enumerate(personal_vocab.get_section('en_words')):
+        for rank, w in enumerate(personal_vocab.english_terms(personal_vocab.load())):
             if w and w.isascii():
                 entries.append((w.lower(), rank, w))
     else:

@@ -9,7 +9,7 @@ Parallel shadow comparison on live typing (ZERO mutation to displayed candidates
 Performance design:
   - Builds Raw Union once and extracts candidate signals/memory scores once per page,
     sharing them across M2, Linear(24d), and MLP(24->H->1).
-  - Uses transposed W1 + C-level sum(map(mul, ...)) for fast 32-bit PIME pure-Python inference.
+  - Uses FP32 batched scoring and reuses identical live and shadow pages.
   - Gracefully degrades to Orig + M2 only when ranker_weights.json is absent.
   - Persists aggregate stats to shadow_stats.json and plaintext commit events to shadow_events.jsonl
     (per user preference), synced with the learning toggle and clear-learning-data action.
@@ -21,7 +21,8 @@ import os
 import time
 import uuid
 from pathlib import Path
-from . import en_dict, habits, rerank
+from . import en_dict, habits, rerank, idle_ranker
+from .idle_ranker import IdleTrainer
 
 STATS_FILE = habits.FILE.parent / 'shadow_stats.json'
 EVENTS_FILE = habits.FILE.parent / 'shadow_events.jsonl'
@@ -29,8 +30,9 @@ WEIGHTS_FILE = habits.FILE.parent / 'ranker_weights.json'
 FEAT_CACHE_FILE = habits.FILE.parent / 'ranker_feat_cache.npz'
 SCHEMA_VERSION = 6
 FEAT_DIM = 20
-RAW_FEAT_DIM = 24
-FEATURE_SCHEMA = 'raw24_v5_single_en'
+RAW_FEAT_DIM = 25
+FEATURE_SCHEMA = 'raw25_v6_exact_match'
+
 BASE_GAP = 0.12
 DELTA_CLAMP = 0.35
 MAX_STEP_DIFF = 0.15
@@ -140,9 +142,36 @@ def _is_extended_full_abbrev(page, target, last_code, last_parts):
     return True
 
 
+def aggregate_single_initial_ai(ai_items, norm_code):
+    """For single-initial input (len==1), aggregate shared first-char AI probability mass
+    for any single Chinese char missing from ai_items (e.g. '了一点'+'了吧' -> '了')."""
+    if len(norm_code or '') != 1 or not ai_items:
+        return ai_items
+    present = set()
+    mass = {}
+    for it in ai_items:
+        if not (isinstance(it, (list, tuple)) and len(it) >= 2 and isinstance(it[1], (int, float))):
+            continue
+        w = (it[0] or '').lstrip()
+        p = float(it[1])
+        if not w or p <= 0.0:
+            continue
+        present.add(w)
+        ch = w[0]
+        if '\u4e00' <= ch <= '\u9fff':
+            mass[ch] = mass.get(ch, 0.0) + p
+    added = [[ch, mp] for ch, mp in mass.items() if ch not in present and mp >= 0.0001]
+    if not added:
+        return ai_items
+    out = list(ai_items) + added
+    out.sort(key=lambda x: -float(x[1]) if (isinstance(x, (list, tuple)) and len(x) >= 2 and isinstance(x[1], (int, float))) else 0.0)
+    return out
+
+
 def build_raw_union(ai_items, rime_page, code, syllable, context, memory, learning_on, preedit, count=5):
     """Build the pre-scoring raw candidate union matching rerank.py source eligibility."""
     norm_code = (code or '').lower().replace('ü', 'v').replace('ve', 'ue')
+    ai_items = aggregate_single_initial_ai(ai_items, norm_code)
     eng_ctx = en_dict.is_english_context(context)
     unsegmented = rerank.is_rime_unsegmented(preedit or code)
     is_syllable = bool(
@@ -205,9 +234,112 @@ def build_raw_union(ai_items, rime_page, code, syllable, context, memory, learni
     return cands, meta
 
 
+def candidate_match_features(word, raw_code, norm_code, char_pinyins=None):
+    """Return `(exact_match, completion_ratio, extra_syllables)` for a candidate vs input code.
+
+    Respects explicit apostrophe separators, full syllables, legal initials (incl. zh/ch/sh),
+    polyphones, and v/ü->u normalization. Unmatchable candidates return `(0.0, -1.0, -1.0)`.
+    """
+    w = (word or '').lstrip()
+    nc = (norm_code or '').lower().replace('ü', 'u').replace('v', 'u')
+    if not w or not nc:
+        return 0.0, -1.0, -1.0
+    if w.isascii() and any(ch.isalpha() for ch in w):
+        wl = w.lower()
+        if wl == nc:
+            return 1.0, 0.0, 0.0
+        if wl.startswith(nc):
+            return 0.0, (len(wl) - len(nc)) / float(len(wl)), 0.0
+        return 0.0, -1.0, -1.0
+    if not all('\u4e00' <= ch <= '\u9fff' for ch in w):
+        return 0.0, -1.0, -1.0
+    table = char_pinyins if char_pinyins is not None else rerank._char_pinyins()
+    char_pys = []
+    for ch in w:
+        pys = table.get(ch)
+        if not pys:
+            return 0.0, -1.0, -1.0
+        norm_pys = tuple(dict.fromkeys(p.lower().replace('ü', 'u').replace('v', 'u') for p in pys if p))
+        if not norm_pys:
+            return 0.0, -1.0, -1.0
+        char_pys.append(norm_pys)
+    raw = (raw_code or '').lower().replace('ü', 'u').replace('v', 'u')
+    # Only explicit apostrophes impose hard segment boundaries; Rime spaces are advisory.
+    groups = [g for g in raw.replace(' ', '').split("'") if g]
+    if not groups:
+        groups = [nc]
+    typed_len = sum(len(g) for g in groups)
+    if typed_len <= 0:
+        return 0.0, -1.0, -1.0
+    n_chars = len(char_pys)
+    # Precompute minimum syllable length for remaining-letter estimates.
+    min_py_len = [min(len(p) for p in pys) for pys in char_pys]
+    suf_min = [0] * (n_chars + 1)
+    for i in range(n_chars - 1, -1, -1):
+        suf_min[i] = suf_min[i + 1] + min_py_len[i]
+
+    best = None  # tuple (is_not_exact, missing_letters, extra_syllables)
+
+    def _dfs(gi, pos, ci):
+        nonlocal best
+        if best == (0, 0, 0):
+            return
+        if gi == len(groups):
+            extra = n_chars - ci
+            miss = suf_min[ci]
+            cand = (0 if extra == 0 else 1, miss, extra)
+            if best is None or cand < best:
+                best = cand
+            return
+        if ci >= n_chars:
+            return
+        g = groups[gi]
+        is_last_group = (gi == len(groups) - 1)
+        pys = char_pys[ci]
+        # Legal complete-match tokens for char ci: full syllable, 1st letter, or zh/ch/sh.
+        seen_tok = set()
+        for py in pys:
+            for tok in (py, py[0], py[:2] if py.startswith(('zh', 'ch', 'sh')) else ''):
+                if not tok or tok in seen_tok:
+                    continue
+                seen_tok.add(tok)
+                if g.startswith(tok, pos):
+                    npos = pos + len(tok)
+                    if npos == len(g):
+                        _dfs(gi + 1, 0, ci + 1)
+                    else:
+                        _dfs(gi, npos, ci + 1)
+        # Allow incomplete syllable prefix only at the very end of the last group.
+        if is_last_group:
+            rem = g[pos:]
+            if rem:
+                best_miss = None
+                for py in pys:
+                    if py.startswith(rem) and len(rem) < len(py):
+                        m = len(py) - len(rem)
+                        if best_miss is None or m < best_miss:
+                            best_miss = m
+                if best_miss is not None:
+                    extra = n_chars - (ci + 1)
+                    miss = best_miss + suf_min[ci + 1]
+                    cand = (1, miss, extra)
+                    if best is None or cand < best:
+                        best = cand
+
+    _dfs(0, 0, 0)
+    if best is None:
+        return 0.0, -1.0, -1.0
+    is_not_exact, miss, extra = best
+    if is_not_exact == 0:
+        return 1.0, 0.0, 0.0
+    comp = miss / float(typed_len + miss) if (typed_len + miss) > 0 else 0.0
+    return 0.0, comp, float(extra)
+
+
 def extract_shared_features(displayed_words, union_cands, ai_items, rime_page, raw_code, norm_code,
                             syllable, context, memory, now, meta, learning_on=True):
-    """Single-pass shared feature extraction for both M2 (20d on displayed) and Linear/MLP (24d on union)."""
+    """Single-pass shared feature extraction for both M2 (20d on displayed) and Linear/MLP (25d on union)."""
+    ai_items = aggregate_single_initial_ai(ai_items, norm_code)
     ai_map = {}
     ai_rank = {}
     for idx, it in enumerate(ai_items or ()):
@@ -305,6 +437,7 @@ def extract_shared_features(displayed_words, union_cands, ai_items, rime_page, r
             in_dict, is_prop,
             unseg * is_ascii, unseg * in_dict,
             s_def, s_char,
+            candidate_match_features(w, raw_code, norm_code)[0],
         ])
 
     return base_scores, m2_feats, u_feats
@@ -338,20 +471,24 @@ def rank_top_k(cands, scores, k=5):
 
 
 class OfflineRankerBundle:
-    """Read-only pure-Python Linear(24d) + MLP(24->H->1) loaded from ranker_weights.json."""
+    """FP32 rankers loaded from ranker_weights.json."""
 
     def __init__(self, weights_path=None):
         self.path = Path(weights_path) if weights_path is not None else WEIGHTS_FILE
-        self.mtime_ns = 0
         self.dim = RAW_FEAT_DIM
-        self.linear_w = None
-        self.mlp_W1_T = None  # hidden x dim (transposed for fast sum(map(mul, ...)))
-        self.mlp_b1 = None
-        self.mlp_w2 = None
-        self.mlp_b2 = 0.0
-        self.loaded = False
+        self.clear_loaded()
+
+    @property
+    def loaded(self):
+        if self._pending_load and idle_ranker.np is not None:
+            self.maybe_reload()
+        return self.linear_w is not None
 
     def maybe_reload(self):
+        np = idle_ranker.np
+        self._pending_load = np is None
+        if self._pending_load:
+            return False
         try:
             st = self.path.stat()
         except OSError:
@@ -380,54 +517,47 @@ class OfflineRankerBundle:
             if h_dim <= 0 or len(w2) != h_dim or any(len(r) != h_dim for r in W1):
                 self.clear_loaded()
                 return False
-            new_lw = [float(x) for x in lw]
-            new_W1_T = [[float(W1[i][j]) for i in range(RAW_FEAT_DIM)] for j in range(h_dim)]
-            new_b1 = [float(x) for x in b1]
-            new_w2 = [float(x) for x in w2]
-            new_b2 = float(b2)
-            self.linear_w = new_lw
-            self.mlp_W1_T = new_W1_T
-            self.mlp_b1 = new_b1
-            self.mlp_w2 = new_w2
-            self.mlp_b2 = new_b2
+            arrays = [np.asarray(value, dtype=np.float32) for value in (lw, W1, b1, w2, b2)]
+            shapes = [(self.dim,), (self.dim, h_dim), (h_dim,), (h_dim,), ()]
+            if any(a.shape != shape or not np.isfinite(a).all() for a, shape in zip(arrays, shapes)):
+                self.clear_loaded()
+                return False
+            self.linear_w, self.mlp_W1, self.mlp_b1, self.mlp_w2, self.mlp_b2 = arrays
+            self._page = None
             self.mtime_ns = st.st_mtime_ns
-            self.loaded = True
             return True
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, OverflowError):
             self.clear_loaded()
             return False
 
     def clear_loaded(self):
+        self._pending_load = False
+        self._page = None
         self.mtime_ns = 0
-        self.linear_w = None
-        self.mlp_W1_T = None
-        self.mlp_b1 = None
-        self.mlp_w2 = None
-        self.mlp_b2 = 0.0
-        self.loaded = False
+        self.linear_w = self.mlp_W1 = self.mlp_b1 = self.mlp_w2 = self.mlp_b2 = None
 
     def score_linear(self, rows):
-        lw = self.linear_w
-        if lw is None:
+        if not self.loaded:
             return None
-        return [sum(map(mul, lw, row)) for row in rows]
+        np = idle_ranker.np
+        x = np.asarray(rows, dtype=np.float32)
+        return (x @ self.linear_w).tolist() if len(x) else []
 
     def score_mlp(self, rows):
-        W1_T = self.mlp_W1_T
-        if W1_T is None:
+        if not self.loaded:
             return None
-        b1 = self.mlp_b1
-        w2 = self.mlp_w2
-        b2 = self.mlp_b2
-        tanh = math.tanh
-        h_range = range(len(b1))
-        out = []
-        for row in rows:
-            s = b2
-            for j in h_range:
-                s += tanh(b1[j] + sum(map(mul, W1_T[j], row))) * w2[j]
-            out.append(s)
-        return out
+        # A whole page is cheaper to batch than to score individual cache misses.
+        key = tuple(map(tuple, rows))
+        if not key:
+            return []
+        if self._page is not None and key == self._page[0]:
+            return self._page[1].copy()
+        np = idle_ranker.np
+        x = np.asarray(key, dtype=np.float32)
+        hidden = np.tanh(x @ self.mlp_W1 + self.mlp_b1)
+        scores = (hidden @ self.mlp_w2 + self.mlp_b2).tolist()
+        self._page = (key, scores)
+        return scores.copy()
 
 
 class ShadowM2:
@@ -480,20 +610,36 @@ class ShadowM2:
             self.w[i] += grads[i]
 
 
+ONLINE = IdleTrainer(WEIGHTS_FILE, FEATURE_SCHEMA, settings=WEIGHTS_FILE.parent / 'settings.json',
+                     factory=OfflineRankerBundle)
+
+
 class ShadowEvaluator:
     """In-memory shadow evaluator attached to SuixieTextService."""
 
-    def __init__(self, stats_path=None, events_path=None, weights_path=None):
-        self.stats_path = Path(stats_path) if stats_path is not None else STATS_FILE
+    def __init__(self, stats_path=None, events_path=None, weights_path=None, eval_benchmarks=False):
+        base = habits.FILE.parent
+        self.eval_benchmarks = bool(eval_benchmarks)
+        self.stats_path = Path(stats_path) if stats_path is not None else (
+            STATS_FILE if base == STATS_FILE.parent else base / 'shadow_stats.json'
+        )
         self.events_path = Path(events_path) if events_path is not None else (
-            self.stats_path.with_name('shadow_events.jsonl') if stats_path is not None else EVENTS_FILE
+            self.stats_path.with_name('shadow_events.jsonl') if stats_path is not None else (
+                EVENTS_FILE if base == EVENTS_FILE.parent else base / 'shadow_events.jsonl'
+            )
         )
         self.weights_path = Path(weights_path) if weights_path is not None else (
-            self.stats_path.with_name('ranker_weights.json') if stats_path is not None else WEIGHTS_FILE
+            self.stats_path.with_name('ranker_weights.json') if stats_path is not None else (
+                WEIGHTS_FILE if base == WEIGHTS_FILE.parent else base / 'ranker_weights.json'
+            )
         )
         self.feat_cache_path = (
-            self.stats_path.with_name('ranker_feat_cache.npz') if stats_path is not None else FEAT_CACHE_FILE
+            self.stats_path.with_name('ranker_feat_cache.npz') if stats_path is not None else (
+                FEAT_CACHE_FILE if base == FEAT_CACHE_FILE.parent else base / 'ranker_feat_cache.npz'
+            )
         )
+        self.online = ONLINE if (stats_path is None and weights_path is None and self.weights_path == WEIGHTS_FILE) else None
+        self.online_revision = 0
         self.enabled = False
         self.model = ShadowM2()
         self.offline = OfflineRankerBundle(weights_path=self.weights_path)
@@ -508,6 +654,8 @@ class ShadowEvaluator:
     def set_enabled(self, enabled):
         enabled = bool(enabled)
         if not enabled:
+            if self.online and self.enabled:
+                self.online.cancel()
             self.enabled = False
             self.abort_composition()
             self._last_commit = None
@@ -574,6 +722,8 @@ class ShadowEvaluator:
             pass
 
     def clear_all(self):
+        if self.online:
+            self.online.cancel()
         self.abort_composition()
         self._last_commit = None
         self._pending_events.clear()
@@ -595,8 +745,13 @@ class ShadowEvaluator:
         self._last_commit = None
 
     def record_page(self, code, displayed_words, ai_items, rime_page, syllable,
-                    context, memory, now, eng_mode=False, is_paging=False):
-        """Freeze visible page state, shared 24d Raw Union features, and all 4 ranker predictions."""
+                    context, memory, now, eng_mode=False, is_paging=False, precomputed=None):
+        """Freeze visible page state and shared 25d Raw Union features.
+
+        In production (`eval_benchmarks=False`), skips M2, Linear, and redundant
+        rerank.rerank() baseline calls, and reuses `precomputed` MLP results
+        from `ime.py` whenever the code matches.
+        """
         if not self.enabled or not code or not displayed_words:
             return
         norm_code = code.lower().replace(' ', '').replace("'", '')
@@ -606,14 +761,32 @@ class ShadowEvaluator:
         if not words:
             return
 
-        # Build Raw Union once (when offline models are loaded, or lightweight meta otherwise)
         has_off = self.offline.loaded
-        if has_off:
+        reused = False
+        u_cands = []
+        u_feats = ()
+        mlp_scores = None
+        meta = None
+        if (
+            precomputed is not None
+            and not eng_mode
+            and not is_paging
+            and precomputed.get('raw_code') == code
+            and precomputed.get('norm_code') == norm_code
+            and precomputed.get('u_cands')
+            and precomputed.get('u_feats')
+        ):
+            u_cands = precomputed['u_cands']
+            u_feats = precomputed['u_feats']
+            mlp_scores = precomputed.get('mlp_scores')
+            meta = precomputed.get('meta')
+            reused = True
+            has_off = True
+        elif has_off and not eng_mode:
             u_cands, meta = build_raw_union(
                 ai_items, rime_page, norm_code, syllable, context, memory, True, code, count=len(words)
             )
-        else:
-            u_cands = []
+        if meta is None:
             meta = {
                 'norm_code': norm_code,
                 'eng_ctx': en_dict.is_english_context(context),
@@ -623,35 +796,52 @@ class ShadowEvaluator:
                 'proper_set': set(),
             }
 
-        base_scores, m2_feats, u_feats = extract_shared_features(
-            words, u_cands, ai_items, rime_page, code, norm_code, syllable, context, memory, now, meta, learning_on=True
-        )
-        m2_idx = self.model.best_index(base_scores, m2_feats)
+        if self.eval_benchmarks:
+            if not reused and has_off and u_cands:
+                base_scores, m2_feats, u_feats = extract_shared_features(
+                    words, u_cands, ai_items, rime_page, code, norm_code, syllable, context, memory, now, meta, learning_on=True
+                )
+            else:
+                base_scores, m2_feats, _ = extract_shared_features(
+                    words, (), ai_items, rime_page, code, norm_code, syllable, context, memory, now, meta, learning_on=True
+                )
+            m2_idx = self.model.best_index(base_scores, m2_feats)
+        else:
+            base_scores = ()
+            m2_feats = ()
+            m2_idx = -1
+            if not reused and has_off and u_cands:
+                _, _, u_feats = extract_shared_features(
+                    (), u_cands, ai_items, rime_page, code, norm_code, syllable, context, memory, now, meta, learning_on=True
+                )
 
         lin_top5 = []
         mlp_top5 = []
         if has_off and u_cands:
-            lin_scores = self.offline.score_linear(u_feats)
-            mlp_scores = self.offline.score_mlp(u_feats)
-            if lin_scores is not None:
-                lin_top5 = rank_top_k(u_cands, lin_scores, k=5)
+            if self.eval_benchmarks:
+                lin_scores = self.offline.score_linear(u_feats)
+                if lin_scores is not None:
+                    lin_top5 = rank_top_k(u_cands, lin_scores, k=5)
+            if mlp_scores is None:
+                mlp_scores = self.offline.score_mlp(u_feats)
             if mlp_scores is not None:
                 mlp_top5 = rank_top_k(u_cands, mlp_scores, k=5)
 
-        # Independently compute legacy rerank.py top-1 so orig_top1 stays a true rule baseline
-        # even when 24d MLP is driving live displayed candidates.
-        rule_top1 = words[0] if words else ''
-        if not eng_mode and not is_paging and (rime_page or ai_items):
-            try:
-                rule_out = rerank.rerank(
-                    ai_items, rime_page, code=norm_code, syllable=syllable, count=len(words),
-                    context=context, memory=memory, learning_on=True, now=now, dynamic=True, preedit=code,
-                )
-                if rule_out:
-                    first_r = rule_out[0]
-                    rule_top1 = (first_r[0] if isinstance(first_r, list) else first_r).lstrip()
-            except Exception:
-                pass
+        # Only re-run legacy rerank.py as an independent baseline when eval_benchmarks=True.
+        rule_top1 = None
+        if self.eval_benchmarks:
+            rule_top1 = words[0] if words else ''
+            if not eng_mode and not is_paging and (rime_page or ai_items):
+                try:
+                    rule_out = rerank.rerank(
+                        ai_items, rime_page, code=norm_code, syllable=syllable, count=len(words),
+                        context=context, memory=memory, learning_on=True, now=now, dynamic=True, preedit=code,
+                    )
+                    if rule_out:
+                        first_r = rule_out[0]
+                        rule_top1 = (first_r[0] if isinstance(first_r, list) else first_r).lstrip()
+                except Exception:
+                    pass
 
         self._ver += 1
         parts = [p for p in (code or '').lower().replace("'", ' ').split() if p.isalpha()]
@@ -664,10 +854,15 @@ class ShadowEvaluator:
             'scenario': _classify_scenario(code, norm_code, syllable, eng_mode, meta['eng_ctx']),
             'is_paging': bool(is_paging),
             'ai_arrived': bool(ai_items),
+            'is_syllable': bool(meta['is_syllable']),
+            'unsegmented': bool(meta['unsegmented']),
+            'eng_ctx': bool(meta['eng_ctx']),
             'base_scores': base_scores,
             'feats': m2_feats,
+            'online_rows': u_feats if not eng_mode else (),
             'm2_top1_idx': m2_idx,
             'offline_active': bool(has_off and u_cands),
+            'bench_active': bool(self.eval_benchmarks),
             'u_cands': u_cands,
             'rule_top1': rule_top1,
             'lin_top5': lin_top5,
@@ -689,7 +884,7 @@ class ShadowEvaluator:
         for k, delta in prev['sc_deltas'].items():
             self.stats['by_scenario'][sc][k] = max(0, self.stats['by_scenario'][sc][k] - delta)
 
-    def record_commit(self, committed_word, chosen_idx, commit_code, is_default_accept, is_undo=False):
+    def record_commit(self, committed_word, chosen_idx, commit_code, is_default_accept, is_undo=False, pick_tier=None):
         """Evaluate all 4 shadow rankers on commit, update M2, and record plaintext event."""
         pages = self._comp_pages
         self._comp_pages = []
@@ -745,12 +940,13 @@ class ShadowEvaluator:
         def _match(w):
             return w.lower() == target.lower() if is_en_target else w == target
 
+        bench_active = bool(last_page.get('bench_active'))
         live_hit = (chosen_idx == 0)
-        rule_top1 = last_page.get('rule_top1') or (words[0] if words else '')
-        orig_hit = _match(rule_top1)
-        m2_hit = (last_page['m2_top1_idx'] == chosen_idx)
-        m2_rescue = (not orig_hit) and m2_hit
-        m2_hurt = orig_hit and (not m2_hit)
+        rule_top1 = last_page.get('rule_top1')
+        orig_hit = _match(rule_top1) if (bench_active and rule_top1) else False
+        m2_hit = (last_page['m2_top1_idx'] == chosen_idx) if bench_active else False
+        m2_rescue = bench_active and (not orig_hit) and m2_hit
+        m2_hurt = bench_active and orig_hit and (not m2_hit)
         sc = last_page['scenario']
 
         off_active = bool(last_page.get('offline_active'))
@@ -759,15 +955,16 @@ class ShadowEvaluator:
         mlp_top5 = last_page.get('mlp_top5') or []
 
         in_union = any(_match(w) for w in u_cands) if off_active else False
-        lin_t1 = bool(lin_top5 and _match(lin_top5[0])) if off_active else False
-        lin_t5 = any(_match(w) for w in lin_top5) if off_active else False
-        lin_rescue = off_active and (not orig_hit) and lin_t1
-        lin_hurt = off_active and orig_hit and (not lin_t1)
+        lin_active = off_active and bench_active
+        lin_t1 = bool(lin_top5 and _match(lin_top5[0])) if lin_active else False
+        lin_t5 = any(_match(w) for w in lin_top5) if lin_active else False
+        lin_rescue = lin_active and (not orig_hit) and lin_t1
+        lin_hurt = lin_active and orig_hit and (not lin_t1)
 
         mlp_t1 = bool(mlp_top5 and _match(mlp_top5[0])) if off_active else False
         mlp_t5 = any(_match(w) for w in mlp_top5) if off_active else False
-        mlp_rescue = off_active and (not orig_hit) and mlp_t1
-        mlp_hurt = off_active and orig_hit and (not mlp_t1)
+        mlp_rescue = (off_active and bench_active and (not orig_hit) and mlp_t1)
+        mlp_hurt = (off_active and bench_active and orig_hit and (not mlp_t1))
 
         stat_deltas = {
             'total_commits': 1,
@@ -777,7 +974,7 @@ class ShadowEvaluator:
             'm2_rescue': int(m2_rescue),
             'm2_hurt': int(m2_hurt),
             'union_recall': int(in_union),
-            'lin_loaded_commits': int(off_active),
+            'lin_loaded_commits': int(lin_active),
             'lin_top1': int(lin_t1),
             'lin_top5': int(lin_t5),
             'lin_rescue': int(lin_rescue),
@@ -795,14 +992,17 @@ class ShadowEvaluator:
             'paging_commits': int(paging_steps > 0),
             'extra_keys_sum': extra_keys,
         }
+        if pick_tier in ('top1', 'home_other', 'paged'):
+            tier = pick_tier
+        else:
+            tier = 'top1' if is_default_accept else 'home_other'
+        legacy_default_accept = bool(is_default_accept)
         if is_undo:
             stat_deltas['undo_reselect'] = 1
-        elif is_default_accept and chosen_idx == 0:
+        elif tier == 'top1':
             stat_deltas['default_accept'] = 1
-        elif chosen_idx > 0:
-            stat_deltas['active_pick_2_5'] = 1
         else:
-            stat_deltas['default_accept'] = 1
+            stat_deltas['active_pick_2_5'] = 1
 
         sc_deltas = {
             'n': 1,
@@ -810,7 +1010,7 @@ class ShadowEvaluator:
             'm2': int(m2_hit),
             'rescue': int(m2_rescue),
             'hurt': int(m2_hurt),
-            'lin_n': int(off_active),
+            'lin_n': int(lin_active),
             'lin': int(lin_t1),
             'lin_rescue': int(lin_rescue),
             'lin_hurt': int(lin_hurt),
@@ -826,23 +1026,44 @@ class ShadowEvaluator:
             self.stats['by_scenario'][sc][k] += d
 
         prev_w = list(self.model.w)
-        feats = last_page['feats']
-        bscores = last_page['base_scores']
+        if bench_active:
+            feats = last_page['feats']
+            bscores = last_page['base_scores']
+            if is_undo and rolled_back_wrong_idx is not None:
+                self.model.update(feats[chosen_idx], feats[rolled_back_wrong_idx],
+                                  UNDO_WEIGHT, bscores[chosen_idx], bscores[rolled_back_wrong_idx])
+            elif chosen_idx > 0:
+                neg_idx = last_page['m2_top1_idx'] if last_page['m2_top1_idx'] != chosen_idx else 0
+                w = UNDO_WEIGHT if is_undo else 1.0
+                self.model.update(feats[chosen_idx], feats[neg_idx], w, bscores[chosen_idx], bscores[neg_idx])
+            elif len(words) >= 2:
+                runner = 1 if last_page['m2_top1_idx'] == 0 else last_page['m2_top1_idx']
+                self.model.update(feats[0], feats[runner], POS_WEIGHT, bscores[0], bscores[runner])
 
-        if is_undo and rolled_back_wrong_idx is not None:
-            self.model.update(feats[chosen_idx], feats[rolled_back_wrong_idx],
-                              UNDO_WEIGHT, bscores[chosen_idx], bscores[rolled_back_wrong_idx])
-        elif chosen_idx > 0:
-            neg_idx = last_page['m2_top1_idx'] if last_page['m2_top1_idx'] != chosen_idx else 0
-            w = UNDO_WEIGHT if is_undo else 1.0
-            self.model.update(feats[chosen_idx], feats[neg_idx], w, bscores[chosen_idx], bscores[neg_idx])
-        elif len(words) >= 2:
-            runner = 1 if last_page['m2_top1_idx'] == 0 else last_page['m2_top1_idx']
-            self.model.update(feats[0], feats[runner], POS_WEIGHT, bscores[0], bscores[runner])
+        # Read-only candidate feature snapshot for future offline ablation (never used by live 25d ranker)
+        raw_code_snap = last_page['raw_code']
+        match_cache = {}
+
+        def _match_snap(w):
+            if w not in match_cache:
+                ex, comp, extra = candidate_match_features(w, raw_code_snap, last_code)
+                match_cache[w] = [int(ex > 0.5), round(float(comp), 4), int(extra) if extra >= 0 else -1]
+            return match_cache[w]
+
+        feat_snap = {
+            'schema': 'match_v1',
+            'target': _match_snap(target),
+            'live_top1': _match_snap(words[0]) if words else None,
+            'displayed': [_match_snap(w) for w in words],
+            'ai_arrived': bool(last_page.get('ai_arrived')),
+            'is_syllable': bool(last_page.get('is_syllable')),
+            'unsegmented': bool(last_page.get('unsegmented')),
+            'eng_ctx': bool(last_page.get('eng_ctx')),
+        }
 
         # Record plaintext commit event with unique event_id and undo linkage for clean replay/training
         event_id = uuid.uuid4().hex[:16]
-        m2_top1_w = words[last_page['m2_top1_idx']] if 0 <= last_page['m2_top1_idx'] < len(words) else ''
+        m2_top1_w = (words[last_page['m2_top1_idx']] if 0 <= last_page['m2_top1_idx'] < len(words) else '') if bench_active else None
         self._pending_events.append({
             'event_id': event_id,
             'replaces_event_id': replaces_event_id,
@@ -855,13 +1076,16 @@ class ShadowEvaluator:
             'chosen_idx': chosen_idx,
             'is_undo': bool(is_undo),
             'is_paging': bool(paging_steps > 0),
+            'pick_tier': tier,
+            'legacy_default_accept': legacy_default_accept,
             'live_top1': words[0] if words else '',
-            'orig_top1': rule_top1,
+            'orig_top1': rule_top1 if bench_active else None,
             'm2_top1': m2_top1_w,
-            'lin_top1': lin_top5[0] if lin_top5 else '',
-            'mlp_top1': mlp_top5[0] if mlp_top5 else '',
+            'lin_top1': (lin_top5[0] if lin_top5 else '') if bench_active else None,
+            'mlp_top1': mlp_top5[0] if mlp_top5 else ('' if off_active else None),
             'displayed': words,
             'union_cands': u_cands[:12],
+            'feat_snap': feat_snap,
         })
 
         self._last_commit = {
@@ -873,6 +1097,10 @@ class ShadowEvaluator:
             'stat_deltas': stat_deltas,
             'sc_deltas': sc_deltas,
         }
+        rows = last_page.get('online_rows')
+        if self.online and rows and norm_code == last_code:
+            index = next((i for i, word in enumerate(u_cands) if _match(word)), None)
+            self.online.enqueue(event_id, replaces_event_id, rows, index, is_default_accept, pick_tier=tier)
         self._dirty_commits += 1
         if self._dirty_commits >= FLUSH_EVERY:
             self.flush()

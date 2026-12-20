@@ -43,6 +43,9 @@ class PersonalMemory:
         self.by_code = {}              # code -> set(word)
         self.abbrev_words = {}         # 2-4 char pure-initial abbrev -> set(word)
         self.user_words_by_code = {}   # code (full/abbr) -> {word: hits}
+        self.personal_by_initial = {}
+        self.personal_english = {}
+        self.staged_word = None
 
     def clear(self):
         self.entries.clear()
@@ -50,10 +53,39 @@ class PersonalMemory:
         self.word_contexts.clear()
         self.by_code.clear()
         self.abbrev_words.clear()
-        self.user_words_by_code.clear()
+        self.clear_user_words()
 
     def clear_user_words(self):
         self.user_words_by_code.clear()
+        self.personal_by_initial.clear()
+        self.personal_english.clear()
+        self.staged_word = None
+
+    def index_personal_words(self, store):
+        """Index active Chinese words by initial for full/abbreviated/mixed input."""
+        from .personal_vocab import active_words
+        self.personal_by_initial.clear()
+        self.personal_english.clear()
+        for entry, hits in active_words(store):
+            word = entry['word']
+            if word.isascii():
+                self.personal_english[word.lower()] = hits
+            elif 2 <= len(word) <= 12:
+                for initial in {p[0] for p in _char_pinyins().get(word[0], ()) if p}:
+                    self.personal_by_initial.setdefault(initial, {})[word] = max(2, hits)
+
+    def _personal_hits(self, code, word):
+        if word.isascii() and word.lower().startswith(code):
+            return self.personal_english.get(word.lower(), 0)
+        if self.staged_word and word == self.staged_word[0] and code in self.staged_word[1]:
+            return max(2, self.user_words_by_code.get(code, {}).get(word, 0))
+        hits = self.user_words_by_code.get(code, {}).get(word, 0)
+        other = self.personal_by_initial.get(code[:1], {}).get(word, 0)
+        if other > hits and len(code) >= len(word):
+            from .user_words import _align_readings
+            if _align_readings(word, code, _char_pinyins()):
+                return other
+        return hits
 
     def register_user_word(self, word, codes, hits=2):
         for c in (codes or ()):
@@ -81,18 +113,19 @@ class PersonalMemory:
                     if not bucket:
                         del self.abbrev_words[ab]
 
-    def _bump(self, table, key, limit, now):
+    def _bump(self, table, key, limit, now, delta=1):
+        delta = max(1, int(delta))
         rec = table.get(key)
         if rec is None:
             if len(table) >= limit:
                 old_key, _ = table.popitem(last=False)
                 if table is self.entries:
                     self._drop_from_indexes(old_key)
-            table[key] = [1, now]
+            table[key] = [min(1000, delta), now]
             if table is self.entries and key[0]:
                 self.by_code.setdefault(key[0], set()).add(key[1])
         else:
-            rec[0] = min(1000, rec[0] + 1)
+            rec[0] = min(1000, rec[0] + delta)
             rec[1] = now
             table.move_to_end(key)
 
@@ -116,12 +149,15 @@ class PersonalMemory:
                         prev = found.get(w)
                         if prev is None or (grec[0], ts) > prev:
                             found[w] = (grec[0], ts)
-        uw_bucket = self.user_words_by_code.get(code)
-        if uw_bucket:
-            for w, uhits in uw_bucket.items():
-                prev = found.get(w)
-                if prev is None or (uhits, 0.0) > prev:
-                    found[w] = (uhits, 0.0)
+        personal = dict.fromkeys(self.user_words_by_code.get(code, ()))
+        if len(code) >= 2:
+            personal.update(dict.fromkeys(self.personal_by_initial.get(code[:1], ())))
+        if self.staged_word and code in self.staged_word[1]:
+            personal[self.staged_word[0]] = None
+        for w in personal:
+            uhits = self._personal_hits(code, w)
+            if uhits and (uhits, 0.0) > found.get(w, (0, 0.0)):
+                found[w] = (uhits, 0.0)
         if not found:
             return []
         ranked = sorted(found.items(), key=lambda x: (-x[1][0], -x[1][1]))
@@ -174,26 +210,27 @@ class PersonalMemory:
             self.by_code.setdefault(code, set()).add(word)
             self.entries.move_to_end(key)
 
-    def _unbump(self, table, key):
+    def _unbump(self, table, key, delta=1):
+        delta = max(1, int(delta))
         rec = table.get(key)
         if rec is None:
             return
-        if rec[0] <= 1:
+        if rec[0] <= delta:
             del table[key]
             if table is self.entries:
                 self._drop_from_indexes(key)
         else:
-            rec[0] -= 1
+            rec[0] -= delta
             rec[1] = None
 
-    def record(self, code, word, context='', now=None):
+    def record(self, code, word, context='', now=None, delta=1):
         if not word:
             return
         now = time.monotonic() if now is None else now
         code = (code or '').lower()
         key_word = word.lstrip()
         if code:
-            self._bump(self.entries, (code, key_word), self.max_entries, now)
+            self._bump(self.entries, (code, key_word), self.max_entries, now, delta=delta)
             tail_key = context[-2:] if (context and len(context) >= 2) else ''
             ctxs = self.word_contexts.setdefault((code, key_word), {})
             if tail_key in ctxs or len(ctxs) < 4:
@@ -206,14 +243,14 @@ class PersonalMemory:
                 if len(context) >= n:
                     self._bump(self.ctx_entries, (context[-n:], code, key_word), self.max_ctx, now)
 
-    def unrecord(self, code, word, context=''):
+    def unrecord(self, code, word, context='', delta=1):
         """Undo one accidental selection's personal boosts without applying global negative penalty."""
         if not word:
             return
         code = (code or '').lower()
         key_word = word.lstrip()
         if code:
-            self._unbump(self.entries, (code, key_word))
+            self._unbump(self.entries, (code, key_word), delta=delta)
             ctxs = self.word_contexts.get((code, key_word))
             if ctxs is not None:
                 tail_key = context[-2:] if (context and len(context) >= 2) else ''
@@ -262,7 +299,7 @@ class PersonalMemory:
         global_hits = float(grec[0]) if grec is not None else 0.0
         if grec is not None and grec[1] is not None:
             best_recency = max(best_recency, 0.5 * math.exp(-max(0.0, now - grec[1]) / self.tau))
-        uw_hits = float(self.user_words_by_code.get(code, {}).get(key_word, 0)) if code else 0.0
+        uw_hits = float(self._personal_hits(code, key_word)) if code else 0.0
         hits = max(code_hits, global_hits, uw_hits)
         if use_ctx and context and len(context) >= 2:
             # Longest-match-only backoff (6 -> 4 -> 2) so one selection never scores three times.
