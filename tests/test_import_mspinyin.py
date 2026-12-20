@@ -173,6 +173,46 @@ class TestImportMsPinyin(unittest.TestCase):
             finally:
                 eng2.close()
 
+    def test_collect_vocab_sections(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            rime_dir = d / 'rime_user'
+            rime_dir.mkdir()
+            (rime_dir / 'mspinyin_import.txt').write_text('随写专词\tsuixiezhuanci\t1\n', encoding='utf8')
+            (rime_dir / 'custom_phrase.txt').write_text('固定短语\tgudingduanyu\t2\n', encoding='utf8')
+            hab = d / 'phrase_counts.json'
+            sj_hash = import_mspinyin.habits.vocabulary()['世界']
+            hab.write_text(json.dumps({'测试词': 5, sj_hash: 12}, ensure_ascii=False), encoding='utf8')
+            cp = d / 'code_prefs.json'
+            cp.write_text('{"ceshi\\t测试": 3}', encoding='utf8')
+            mp = d / 'my_phrases.json'
+            mp.write_text('{"自动词": 4}', encoding='utf8')
+            cand = d / 'phrase_candidates.json'
+            cand.write_text('{"候选词": 2}', encoding='utf8')
+            en_u = d / 'user_en_words.txt'
+            en_u.write_text('# comment\nQwen\nDeepSeek\n', encoding='utf8')
+
+            secs = import_mspinyin.collect_vocab_sections(
+                rime_user_dir=rime_dir,
+                habits_file=hab,
+                code_prefs_file=cp,
+                my_phrases_file=mp,
+                candidates_file=cand,
+                en_user_file=en_u,
+            )
+            by_key = {s['key']: s for s in secs}
+            self.assertEqual(by_key['imported']['count'], 1)
+            self.assertEqual(by_key['imported']['lines'], ['随写专词\tsuixiezhuanci'])
+            self.assertEqual(by_key['custom']['count'], 1)
+            self.assertEqual(by_key['custom']['lines'], ['固定短语\tgudingduanyu\t2'])
+            self.assertEqual(by_key['habits']['count'], 3)
+            self.assertTrue(by_key['habits']['lines'][0].startswith('世界\t(12 次)'))
+            self.assertIn('测试 [ceshi]\t(3 次)', by_key['habits']['lines'])
+            self.assertEqual(by_key['auto_phrases']['count'], 2)
+            self.assertEqual(by_key['en_user']['count'], 2)
+            self.assertEqual(by_key['en_user']['lines'], ['Qwen', 'DeepSeek'])
+            self.assertTrue(all(s['error'] is None for s in secs))
+
 
 if __name__ == '__main__':
     unittest.main()

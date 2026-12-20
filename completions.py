@@ -52,7 +52,7 @@ def learn_phrases(text,threshold=AUTO_PHRASE_THRESHOLD,include_zh=False,known_zh
     with _phrase_lock:
         return _learn_phrases(text,threshold,include_zh,known_zh)
 
-def _learn_phrases(text,threshold,include_zh=False,known_zh=None):
+def filter_phrase_words(text,include_zh=False,known_zh=None):
     words=re.findall(r'(?<![A-Za-z0-9_])[A-Za-z]{3,32}(?![A-Za-z0-9_])',text or '')
     words=[w for w in words if allowed('',w) and not _SENSITIVE_WORD.match(w)]
     if include_zh:
@@ -60,24 +60,36 @@ def _learn_phrases(text,threshold,include_zh=False,known_zh=None):
         if re.fullmatch(r'[\u4e00-\u9fff]{2,12}',s) and allowed('',s) and not _SENSITIVE_ZH.search(s):
             if known_zh is None or s not in known_zh:
                 words.append(s)
+    return words
+
+def apply_phrases_to_store(store, words, threshold=AUTO_PHRASE_THRESHOLD):
+    """Apply each filtered observation to one counter, including legacy overlaps."""
+    book = store['phrases']
+    pending = store['phrase_candidates']
+    promoted = []
+    for word in words:
+        coded = store.get('user_words', {}).get(word) if store.get('version') == 2 else None
+        if coded:
+            _personal_vocab_mod().learn_coded_word(store, word, coded['codes'])
+        elif word in book:
+            book[word] += 1
+        else:
+            pending[word] = pending.get(word, 0) + 1
+            if pending[word] >= threshold:
+                book[word] = pending.pop(word)
+                promoted.append(word)
+    return promoted, bool(words)
+
+
+def _learn_phrases(text,threshold,include_zh=False,known_zh=None):
+    words=filter_phrase_words(text,include_zh=include_zh,known_zh=known_zh)
     if not words: return []
     if _use_unified():
         pv = _personal_vocab_mod()
         promoted = []
         def _up(store):
-            book = store['phrases']
-            cand = store['phrase_candidates']
-            changed = False
-            for w in words:
-                if w in book:
-                    book[w] += 1
-                    changed = True
-                else:
-                    cand[w] = cand.get(w, 0) + 1
-                    changed = True
-                    if cand[w] >= threshold:
-                        book[w] = cand.pop(w)
-                        promoted.append(w)
+            prom, changed = apply_phrases_to_store(store, words, threshold=threshold)
+            promoted.extend(prom)
             return changed
         pv.update(_up)
         return promoted

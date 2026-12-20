@@ -10,7 +10,7 @@ _paths.setup()
 import completions
 import ime_worker
 import learning
-from input_methods.suixie import habits, ime as ime_mod, private_store
+from input_methods.suixie import habits, ime as ime_mod, personal_vocab, private_store, user_words
 
 
 class _FakeEngine:
@@ -46,15 +46,24 @@ class TestLegacyHabitsMigration(unittest.TestCase):
         orig_legacy = habits.LEGACY_FILE
         orig_code = habits.CODE_FILE
         orig_legacy_code = habits.LEGACY_CODE_FILE
+        orig_pv = personal_vocab.FILE
+        orig_uw = user_words.FILE
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             habits.FILE = d / 'phrase_counts.json'
             habits.LEGACY_FILE = d / 'phrase_counts.dpapi'
             habits.CODE_FILE = d / 'code_prefs.json'
             habits.LEGACY_CODE_FILE = d / 'code_prefs.dpapi'
+            personal_vocab.FILE = d / 'personal_vocab.json'
+            user_words.FILE = d / 'personal_vocab.json'
             try:
                 private_store.write(habits.LEGACY_CODE_FILE, json.dumps({'cs\t测试': 4}, ensure_ascii=False))
                 svc = ime_mod.SuixieTextService(None)
+                # Safety guard: ensure ShadowEvaluator is strictly isolated inside temp dir
+                for sp in (svc._shadow.stats_path, svc._shadow.events_path,
+                           svc._shadow.weights_path, svc._shadow.feat_cache_path):
+                    self.assertTrue(Path(sp).resolve().is_relative_to(d.resolve()), f'Path leaked: {sp}')
+                self.assertIsNone(svc._shadow.online)
                 svc.options = {'learning': 1, 'ai': 0}
                 svc.customizeUI = lambda **kw: None
                 svc._restore_habits()
@@ -85,6 +94,8 @@ class TestLegacyHabitsMigration(unittest.TestCase):
                 habits.LEGACY_FILE = orig_legacy
                 habits.CODE_FILE = orig_code
                 habits.LEGACY_CODE_FILE = orig_legacy_code
+                personal_vocab.FILE = orig_pv
+                user_words.FILE = orig_uw
 
     def test_corrupt_legacy_code_prefs_preserved_on_new_write(self):
         orig_code = habits.CODE_FILE
@@ -108,7 +119,7 @@ class TestLegacyHabitsMigration(unittest.TestCase):
 
 
 class TestWorkerLearningGateAndRanking(unittest.TestCase):
-    def test_learning_off_disables_phrases_and_on_merges_by_score(self):
+    def test_worker_returns_only_model_probabilities(self):
         orig_file = completions.FILE
         with tempfile.TemporaryDirectory() as td:
             completions.FILE = Path(td) / 'my_phrases.json'
@@ -127,13 +138,13 @@ class TestWorkerLearningGateAndRanking(unittest.TestCase):
                 res_off2 = sess.handle_request({'context': '', 'spelling': 'al', 'count': 2})
                 self.assertEqual([w for w, _ in res_off2], ['alpha', 'alpine'])
 
-                # learning=1, count=2: albatross (0.11) must NOT evict higher-prob model candidate alpine (0.25).
+                # Personal terms cannot evict model hits.
                 res_on_2 = sess.handle_request({'context': '', 'spelling': 'al', 'count': 2, 'learning': 1})
                 self.assertEqual([w for w, _ in res_on_2], ['alpha', 'alpine'])
 
-                # learning=1, count=3: albatross appears in 3rd slot without overriding top model candidates.
+                # Even a free slot must not be filled with an invented model probability.
                 res_on_3 = sess.handle_request({'context': '', 'spelling': 'al', 'count': 3, 'learning': 1})
-                self.assertEqual([w for w, _ in res_on_3], ['alpha', 'alpine', 'albatross'])
+                self.assertEqual(res_on_3, res_off)
             finally:
                 completions.FILE = orig_file
 

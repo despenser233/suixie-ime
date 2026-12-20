@@ -221,6 +221,9 @@ assert p95 < 1.0, f'rerank P95 too high: {p95:.3f}ms'
 # 4. Preferences persistence for rerank switch + IME integration in isolated temp dir
 orig_habits_file = habits.FILE
 orig_code_file = habits.CODE_FILE
+orig_pv_root = ime.personal_vocab.ROOT
+orig_pv_file = ime.personal_vocab.FILE
+orig_uw_file = ime.user_words.FILE
 orig_settings = ime.SETTINGS
 orig_pref_file = preferences.FILE
 orig_learn_data = learning.DATA
@@ -256,6 +259,11 @@ try:
         assert preferences.read()['rerank'] == 1
         assert preferences.clean({})['rerank'] == 1
 
+        pv_dir = d / 'pv'
+        pv_dir.mkdir(exist_ok=True)
+        ime.personal_vocab.ROOT = pv_dir
+        ime.personal_vocab.FILE = pv_dir / 'personal_vocab.json'
+        ime.user_words.FILE = ime.personal_vocab.FILE
         habits.FILE = d / 'habits.dpapi'
         habits.CODE_FILE = d / 'code_prefs.dpapi'
         learning.DATA = d / 'learning_samples.dpapi'
@@ -267,6 +275,9 @@ try:
         mock = SlowMock()
         ime._worker = mock
         s = ime.SuixieTextService(object())
+        for _sp in (s._shadow.stats_path, s._shadow.events_path, s._shadow.weights_path, s._shadow.feat_cache_path):
+            assert Path(_sp).resolve().is_relative_to(d.resolve()), f'Shadow path leaked: {_sp}'
+        assert s._shadow.online is None
         s.handleRequest(dict(method='onActivate', isKeyboardOpen=True))
 
         def press_on(svc, k, ch='', up=True):
@@ -522,6 +533,9 @@ try:
 finally:
     habits.FILE = orig_habits_file
     habits.CODE_FILE = orig_code_file
+    ime.personal_vocab.ROOT = orig_pv_root
+    ime.personal_vocab.FILE = orig_pv_file
+    ime.user_words.FILE = orig_uw_file
     ime.SETTINGS = orig_settings
     preferences.FILE = orig_pref_file
     learning.DATA = orig_learn_data

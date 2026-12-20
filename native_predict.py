@@ -255,6 +255,33 @@ class Predictor:
                 self._restore_ctx(ctx_slot, ctx_ids)
         return results
 
+    def continuation_distribution(self, context, token_ids):
+        """Score a temporary exact token path, restoring the formal KV state."""
+        ids = self._tokenize_text(context, add_special=True)
+        if not ids or not token_ids:
+            raise ValueError('Expected context and a nonempty path')
+        previous = list(self.ids)
+        slot = self._snapshot_ctx(previous) if previous else None
+        try:
+            if previous != ids:
+                # Do not evict the saved slot while evaluating a speculative path.
+                self.remove(self.mem, 0, 0, -1)
+                self.ids = []
+                self._decode_tokens(ids)
+            buf = (I * len(token_ids))(*token_ids)
+            if self.decode(self.ctx, self.batch(buf, len(token_ids))):
+                raise RuntimeError('continuation decode failed')
+            scores = np.ctypeslib.as_array(self.logits(self.ctx, -1), shape=(self.n,))
+            weights = np.exp(scores - scores.max())
+            return weights, float(weights.sum())
+        finally:
+            if slot is not None:
+                self._restore_ctx(slot, previous)
+            else:
+                self.remove(self.mem, 0, 0, -1)
+                self.ids = []
+                self._logits_valid = False
+
     def predict(self, text):
         ids = self._tokenize_text(text, add_special=True)
         if not ids:

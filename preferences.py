@@ -8,7 +8,8 @@ LIMITS = {'count': (1,8,8), 'delay': (100,1500,500), 'context': (4,128,128),
 LIMITS.update(dict(associations=(0,1,0),sentences=(0,1,1),mode=(0,2,2), ai=(0,1,1), rerank=(0,1,1),
                    dynamic_rerank=(0,1,1), multitoken=(0,1,1), model=(0,2,2),
                    length=(2,2,2), layout=(0,1,0), font=(0,2,0),
-                   theme=(0,2,0), radius=(0,16,9), opacity=(65,100,100), accept=(0,1,1)))
+                   theme=(0,2,0), radius=(0,16,9), opacity=(65,100,100), accept=(0,1,1),
+                   first_token_direct=(0,1,0)))
 
 def clean(data):
     return {k: max(low,min(high,int(data.get(k,default))))

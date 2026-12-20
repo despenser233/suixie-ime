@@ -328,8 +328,7 @@ def collect_vocab_sections(
     try:
         pc = pv_data['counts'] if use_unified else _read_json_counts(hab_file)
         cp = pv_data['code_prefs'] if use_unified else _read_json_counts(cp_file)
-        uw = pv_data['user_words'] if use_unified else {}
-        hab_count = len(pc) + len(cp) + len(uw)
+        hab_count = len(pc) + len(cp)
         rev_vocab = {hid: word for word, hid in habits.vocabulary().items()}
         for key, cnt in sorted(pc.items(), key=lambda kv: (-kv[1], kv[0])):
             label = rev_vocab.get(key)
@@ -346,24 +345,40 @@ def collect_vocab_sections(
                     hab_lines.append(f'{word} [{code}]\t({cnt} 次)')
                 else:
                     hab_lines.append(f'{key}\t({cnt} 次)')
-        if uw:
-            if hab_lines:
-                hab_lines.append('')
-            hab_lines.append(f'# 自造新词（{len(uw)} 条）')
-            for word, info in sorted(uw.items(), key=lambda kv: (-kv[1].get('hits', 0), kv[0])):
-                codes_s = ','.join(info.get('codes', ()))
-                hab_lines.append(f'{word} [{codes_s}]\t({info.get("hits", 0)} 次)')
     except (OSError, ValueError) as exc:
         hab_err = str(exc)
     sections.append({
         'key': 'habits',
-        'title': '个人词频与自造词',
+        'title': '个人词频与编码偏好',
         'path': hab_file,
-        'description': '统一存于 personal_vocab.json 的个人词频、同码偏好与自造新词。',
+        'description': '统一存于 personal_vocab.json 的个人词频与同码偏好。',
         'lines': hab_lines,
         'count': hab_count,
         'error': hab_err,
     })
+
+    if use_unified:
+        lines = []
+        pending = []
+        for entry, hits in sorted(personal_vocab.active_words(pv_data),
+                                  key=lambda pair: (-pair[1], pair[0]['word'])):
+            codes = ', '.join(entry['codes'])
+            label = entry['word'] + (f' [{codes}]' if codes else '')
+            detail = '手动' if entry.get('manual') else '已收录'
+            if hits:
+                detail += f' · {hits} 次'
+            lines.append(f'{label}\t({detail})')
+        for entry in pv_data['personal_words'].values():
+            sources = entry['sources']
+            if not entry.get('manual') and set(sources) == {'phrase_candidate'}:
+                hits = sources['phrase_candidate']['hits']
+                pending.append(f"{entry['word']}\t({hits} 次 · 待收录)")
+        sections.append({
+            'key': 'personal_words', 'title': '个人词条', 'path': pv_file,
+            'description': f'中文新词、常用短语和英文词统一管理。已收录 {len(lines)} 条，待收录 {len(pending)} 条。',
+            'lines': lines + pending, 'count': len(lines) + len(pending), 'error': None,
+        })
+        return sections
 
     auto_lines = []
     auto_err = None

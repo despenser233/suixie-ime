@@ -5,7 +5,7 @@ from candidate_filter import allowed
 ROOT=Path(__file__).resolve().parent
 import sys
 sys.path.append(str(ROOT/'suixie-ime'/'python'))
-from input_methods.suixie import habits, en_dict
+from input_methods.suixie import habits, en_dict, personal_vocab
 DATA=ROOT/'learning_samples.txt'
 LEGACY_DATA=ROOT/'learning_samples.dpapi'
 MODEL=ROOT/'personal.gguf'
@@ -36,23 +36,31 @@ def read():
         return private_store.read(LEGACY_DATA)
     return ''
 
-def capture(text):
-    lines=clean(text)
-    if not lines: return '没有合适样本，请检查长度或敏感信息'
-    old=clean(read())
-    new=[s for s in lines if s not in old]
-    if not new: return '已有相同样本'
-    save('\n'.join(old+new))
-    return f'已收录 {len(new)} 条样本'
-
-def save(text):
+def _write_locked(text):
     content=''.join(s+'\n' for s in clean(text))
     tmp=DATA.with_name(DATA.name+'.tmp')
     tmp.write_text(content,encoding='utf8')
     tmp.replace(DATA)
+    if DATA==ROOT/'learning_samples.txt' and LEGACY_DATA.exists():
+        LEGACY_DATA.unlink(missing_ok=True)
+    return content
+
+def capture(text):
+    lines=clean(text)
+    if not lines: return '没有合适样本，请检查长度或敏感信息'
+    with personal_vocab._cross_process_lock(DATA):
+        old=clean(read())
+        new=[s for s in lines if s not in old]
+        if not new: return '已有相同样本'
+        content=_write_locked('\n'.join(old+new))
     if DATA==ROOT/'learning_samples.txt':
-        if LEGACY_DATA.exists():
-            LEGACY_DATA.unlink(missing_ok=True)
+        en_dict.promote_from_text(content,min_hits=2)
+    return f'已收录 {len(new)} 条样本'
+
+def save(text):
+    with personal_vocab._cross_process_lock(DATA):
+        content=_write_locked(text)
+    if DATA==ROOT/'learning_samples.txt':
         en_dict.promote_from_text(content,min_hits=2)
 
 def remember(ids):

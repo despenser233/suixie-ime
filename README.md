@@ -2,6 +2,8 @@
 
 基于 Windows TSF（PIME + Rime 雾凇词库）与本地 Qwen3.5（`llama.cpp` Vulkan 常驻推理）的本地个性化 AI 拼音输入法。
 
+当前[项目计划](PLAN.md)聚焦首选识别准确率，优先解决多词组合召回、候选池覆盖和错误归因。
+
 ## 仓库结构（双仓库管理）
 
 - **远程仓库**：https://github.com/despenser233/suixie-ime.git

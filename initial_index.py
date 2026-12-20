@@ -15,6 +15,7 @@ import numpy as np
 CACHE_VERSION=2
 CACHE_MAX_FILE_BYTES=64*1024*1024
 CACHE_MAX_JSON_BYTES=48*1024*1024
+_DIGRAPH_INITIALS=frozenset(('zh','ch','sh'))
 
 
 def _cache_dir():
@@ -397,6 +398,8 @@ class InitialIndex:
         if any(f.startswith(code) for f in full):
             return True
         if mode and code not in self.syllables and (mode==2 or not set(code)&set('aeiouv')):
+            if code in _DIGRAPH_INITIALS:
+                return any(a==code for a in abbr)
             return any(a.startswith(code) for a in abbr)
         return False
 
@@ -404,13 +407,19 @@ class InitialIndex:
         if code in self.groups:
             return self._best(self.groups[code],weights,total,count)
         if not re.fullmatch('[a-z]{2,96}',code): return []
-        def matches(entries):
+        def matches(entries,exact=False):
             lo=bisect_left(entries,(code,))
+            if exact:
+                res=set()
+                while lo<len(entries) and entries[lo][0]==code:
+                    res.add(entries[lo][1])
+                    lo+=1
+                return res
             hi=bisect_left(entries,(code+'{',))
             return {t for _,t in entries[lo:hi]}
         ids=matches(self.full)
         if mode and code not in self.syllables and (mode==2 or not set(code)&set('aeiouv')):
-            ids.update(matches(self.abbreviated))
+            ids.update(matches(self.abbreviated,exact=(code in _DIGRAPH_INITIALS)))
         return self._best(np.fromiter(ids,dtype=np.int32),weights,total,count)
 
     def _best(self,ids,weights,total,count):

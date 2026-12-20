@@ -33,7 +33,7 @@ n_layers=len(model.model.layers)
 for i in range(n_layers-4,n_layers):
     mlp=model.model.layers[i].mlp
     layers[i]=mlp.down_proj=Delta(mlp.down_proj)
-opt=torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],lr=.001 if test else .0003)
+opt=torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],lr=0.001)
 pad_id=tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0)
 batch_size=4
 def loss(batch):

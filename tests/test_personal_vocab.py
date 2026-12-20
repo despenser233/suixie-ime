@@ -36,6 +36,37 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class TestPersonalVocab(unittest.TestCase):
+    def test_v2_single_table_and_stable_migration(self):
+        legacy = {'version': 1, 'counts': {'词汇': 8}, 'code_prefs': {'hai\t氦': 2},
+                  'user_words': {'写一段': {'codes': ['xyd'], 'hits': 2}},
+                  'en_words': ['Qwen', 'Codex'],
+                  'phrases': {'写一段': 5, 'Qwen': 6, 'qwen': 2, 'AlphaNew': 4},
+                  'phrase_candidates': {'候选词': 2}}
+        self.pv_file.write_text(json.dumps(legacy), encoding='utf8')
+        migrated = personal_vocab.update(lambda d: True, path=self.pv_file, upgrade=True)
+        disk = json.loads(self.pv_file.read_text(encoding='utf8'))
+        self.assertEqual(set(disk), {'version', 'personal_words', 'counts', 'code_prefs'})
+        self.assertEqual(disk['version'], 2)
+        self.assertEqual(len(disk['personal_words']), 5)
+        self.assertEqual(personal_vocab.english_terms(migrated), ['Qwen', 'Codex', 'AlphaNew'])
+        self.assertEqual(dict((e['word'], h) for e, h in personal_vocab.active_words(migrated))['写一段'], 5)
+        self.assertEqual(migrated, personal_vocab.load(self.pv_file))
+        for key in legacy.keys() - {'version'}:
+            self.assertEqual(migrated[key], legacy[key])
+        backup = self.root / 'legacy_vocab_backup' / 'personal_vocab.v1.json'
+        self.assertEqual(json.loads(backup.read_text(encoding='utf8')), legacy)
+        personal_vocab.update(lambda d: personal_vocab.learn_coded_word(d, '写一段', ['xieyiduan']), path=self.pv_file)
+        entry = personal_vocab.load(self.pv_file)['user_words']['写一段']
+        self.assertEqual(entry, {'hits': 6, 'codes': ['xieyiduan', 'xyd']})
+
+    def test_corrupt_v2_cannot_be_overwritten(self):
+        for obj in [{'version': 2}, {'version': 2, 'personal_words': {'broken': {}}}]:
+            original = json.dumps(obj)
+            self.pv_file.write_text(original, encoding='utf8')
+            with self.assertRaises(ValueError):
+                personal_vocab.set_section('en_words', [], path=self.pv_file)
+            self.assertEqual(self.pv_file.read_text(encoding='utf8'), original)
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)

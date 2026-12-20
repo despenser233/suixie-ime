@@ -19,7 +19,7 @@ class TestShadowEvaluator(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.stats_path = Path(self._tmp.name) / 'shadow_stats.json'
-        self.ev = shadow_eval.ShadowEvaluator(stats_path=self.stats_path)
+        self.ev = shadow_eval.ShadowEvaluator(stats_path=self.stats_path, eval_benchmarks=True)
         self.ev.set_enabled(True)
         self.mem = rerank.PersonalMemory()
 
@@ -238,6 +238,25 @@ class TestShadowEvaluator(unittest.TestCase):
         self.assertEqual(svc.words, [])
         self.assertEqual(svc.context, '')
         self.assertFalse(svc.showCandidates)
+        self.assertEqual(svc._hidden_ime_hwnds, [100])
+        # Clearing empty composition before next keystroke must preserve _hidden_ime_hwnds until next display(words)
+        svc.clear()
+        self.assertEqual(svc._hidden_ime_hwnds, [100])
+        shown_calls = []
+        orig_show = ime._mouse_watcher._show_windows
+        orig_client = svc.client
+        try:
+            ime._mouse_watcher._show_windows = lambda hs: shown_calls.append(list(hs))
+            svc.client = object()
+            svc.code = 'n'
+            svc.display(['你'])
+            self.assertEqual(shown_calls, [[100]])
+            self.assertEqual(svc._hidden_ime_hwnds, [])
+        finally:
+            ime._mouse_watcher._show_windows = orig_show
+            svc.client = orig_client
+            svc.code = ''
+            svc.words = []
         # Active pinyin composition is NOT cleared by prediction mouse dismiss
         svc.code = 'mx'
         svc.words = ['明显', '模型']
@@ -365,7 +384,7 @@ class TestShadowEvaluator(unittest.TestCase):
             'linear_w': lw, 'mlp_W1': W1, 'mlp_b1': b1, 'mlp_w2': w2, 'mlp_b2': 0.0,
         }), encoding='utf8')
 
-        ev = shadow_eval.ShadowEvaluator(stats_path=self.stats_path, weights_path=wpath)
+        ev = shadow_eval.ShadowEvaluator(stats_path=self.stats_path, weights_path=wpath, eval_benchmarks=True)
         ev.set_enabled(True)
         self.assertTrue(ev.offline.loaded)
 
@@ -499,6 +518,86 @@ class TestShadowEvaluator(unittest.TestCase):
         diff_mlp = max(abs(a - b) for a, b in zip(np_mlp, py32['mlp']))
         self.assertLess(diff_lin, 1e-5)
         self.assertLess(diff_mlp, 1e-5)
+
+
+    def test_live_mode_skips_benchmarks_and_reuses_precomputed(self):
+        lw = [0.0] * shadow_eval.RAW_FEAT_DIM
+        lw[1] = 5.0
+        W1 = [[0.0] * 4 for _ in range(shadow_eval.RAW_FEAT_DIM)]
+        W1[1][0] = 2.0
+        b1 = [0.0, 0.0, 0.0, 0.0]
+        w2 = [3.0, 0.0, 0.0, 0.0]
+        wpath = self.stats_path.with_name('ranker_weights_live.json')
+        wpath.write_text(json.dumps({
+            'version': 2, 'feature_schema': shadow_eval.FEATURE_SCHEMA,
+            'dim': shadow_eval.RAW_FEAT_DIM, 'hidden': 4,
+            'linear_w': lw, 'mlp_W1': W1, 'mlp_b1': b1, 'mlp_w2': w2, 'mlp_b2': 0.0,
+        }), encoding='utf8')
+
+        ev = shadow_eval.ShadowEvaluator(stats_path=self.stats_path, weights_path=wpath)
+        self.assertFalse(ev.eval_benchmarks)
+        ev.set_enabled(True)
+        enqueued = []
+        class _FakeOnline:
+            def enqueue(self, *args, **kwargs):
+                enqueued.append(args)
+            def cancel(self):
+                pass
+        ev.online = _FakeOnline()
+
+        u_cands = ['模型', '明显']
+        u_feats = [[0.0] * shadow_eval.RAW_FEAT_DIM, [0.0] * shadow_eval.RAW_FEAT_DIM]
+        u_feats[0][1] = 1.0
+        mlp_scores = [2.5, 0.1]
+        pre = {
+            'raw_code': 'm x',
+            'norm_code': 'mx',
+            'u_cands': u_cands,
+            'u_feats': u_feats,
+            'mlp_scores': mlp_scores,
+            'meta': {'norm_code': 'mx', 'eng_ctx': False, 'unsegmented': False,
+                     'is_syllable': False, 'dict_set': set(), 'proper_set': set()},
+        }
+        orig_build = shadow_eval.build_raw_union
+        orig_extract = shadow_eval.extract_shared_features
+        orig_score_lin = ev.offline.score_linear
+        orig_score_mlp = ev.offline.score_mlp
+        orig_rerank = shadow_eval.rerank.rerank
+        def _boom(*a, **kw):
+            raise AssertionError('should not be called when precomputed and eval_benchmarks=False')
+        shadow_eval.build_raw_union = _boom
+        shadow_eval.extract_shared_features = _boom
+        ev.offline.score_linear = _boom
+        ev.offline.score_mlp = _boom
+        shadow_eval.rerank.rerank = _boom
+        try:
+            ev.record_page('m x', ['模型', '明显'], [['模型', 0.05]], ['明显', '模型'],
+                           False, '测试', self.mem, 1000.0, precomputed=pre)
+        finally:
+            shadow_eval.build_raw_union = orig_build
+            shadow_eval.extract_shared_features = orig_extract
+            ev.offline.score_linear = orig_score_lin
+            ev.offline.score_mlp = orig_score_mlp
+            shadow_eval.rerank.rerank = orig_rerank
+
+        ev.record_commit('模型', 0, 'mx', is_default_accept=True)
+        ev.flush()
+        events = [json.loads(line) for line in ev.events_path.read_text(encoding='utf8').splitlines() if line.strip()]
+        self.assertEqual(len(events), 1)
+        self.assertIsNone(events[0]['orig_top1'])
+        self.assertIsNone(events[0]['m2_top1'])
+        self.assertIsNone(events[0]['lin_top1'])
+        self.assertEqual(events[0]['mlp_top1'], '模型')
+        self.assertEqual(events[0]['live_top1'], '模型')
+        self.assertEqual(ev.stats['orig_top1'], 0)
+        self.assertEqual(ev.stats['m2_top1'], 0)
+        self.assertEqual(ev.stats['lin_loaded_commits'], 0)
+        self.assertEqual(ev.stats['mlp_loaded_commits'], 1)
+        self.assertEqual(ev.stats['mlp_top1'], 1)
+        self.assertEqual(len(enqueued), 1)
+        self.assertEqual(enqueued[0][2], u_feats)
+        self.assertEqual(enqueued[0][3], 0)
+        self.assertTrue(all(abs(x) == 0.0 for x in ev.model.w))
 
 
 if __name__ == '__main__':

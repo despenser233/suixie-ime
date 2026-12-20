@@ -312,6 +312,13 @@ if (-not $SkipPime) {
         }
     }
 
+    # Embedded PIME is CPython 3.15 x86, separate from the desktop venv.
+    $NpTarget = Join-Path $PluginSrc "vendor\np315"
+    if (-not (Test-Path (Join-Path $NpTarget "numpy\__init__.py")) -and -not $DryRun) {
+        & $VenvPy -m pip install --only-binary=:all: --no-deps --no-compile --platform win32 --implementation cp --python-version 3.15 --abi cp315 --target $NpTarget "numpy==2.5.5"
+        if ($LASTEXITCODE -ne 0) { throw "Failed to install 32-bit NumPy for PIME" }
+    }
+
     # Copy rime.dll & essay.txt from PIME's bundled rime plugin if missing locally
     $LocalRimeDll = Join-Path $PluginSrc "rime_core\rime.dll"
     $LocalEssay = Join-Path $PluginSrc "rime_core\data\essay.txt"
@@ -334,7 +341,7 @@ if (-not $SkipPime) {
     } else {
         New-Item -ItemType Directory -Path $PimePluginDst -Force | Out-Null
         New-Item -ItemType Directory -Path (Join-Path $PimePluginDst "rime_core\data") -Force | Out-Null
-        $pyFiles = @("__init__.py","bridge.py","en_dict.py","en_words.txt","habits.py","ime.json","ime.py","icon.ico","paths.py","personal_vocab.py","pinyin.py","private_store.py","rerank.py","rime_engine.py","sentence_capture.py","shadow_eval.py","user_words.py")
+        $pyFiles = @("__init__.py","bridge.py","growing_page.py","en_dict.py","en_words.txt","habits.py","ime.json","ime.py","icon.ico","incremental_decode.py","paths.py","personal_vocab.py","pinyin.py","private_store.py","rerank.py","rime_engine.py","sentence_capture.py","shadow_eval.py","idle_ranker.py","user_words.py")
         $missingPy = @()
         foreach ($f in $pyFiles) {
             if (-not (Test-Path (Join-Path $PluginSrc $f))) { $missingPy += $f }
@@ -355,10 +362,37 @@ if (-not $SkipPime) {
         }
         $vendorSrc = Join-Path $PluginSrc "vendor"
         if (Test-Path $vendorSrc) {
-            Copy-Item $vendorSrc $PimePluginDst -Recurse -Force
+            $vendorDst = Join-Path $PimePluginDst "vendor"
+            New-Item -ItemType Directory -Force -Path $vendorDst | Out-Null
+            foreach ($pkg in Get-ChildItem -LiteralPath $vendorSrc) {
+                # Loaded NumPy extension modules are locked by the running backend.
+                if ($pkg.Name -eq "np315" -and (Test-Path (Join-Path $vendorDst "np315\numpy-2.5.5.dist-info\METADATA"))) { continue }
+                Copy-Item -LiteralPath $pkg.FullName -Destination $vendorDst -Recurse -Force
+            }
         }
         Get-Process python -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "*PIME*" } | Stop-Process -Force
+        # Prebuild Rime/char-pinyin caches so the first logon after a sync does
+        # not have to perform the 15-22s cold build on the user's first key.
+        $PimePython = Join-Path $PimeDir "python\python3\python.exe"
+        $PrebuildScript = Join-Path $Root "ime-setup\prebuild_pime.py"
+        if ((Test-Path -LiteralPath $PimePython) -and (Test-Path -LiteralPath $PrebuildScript)) {
+            Write-Host "Prebuilding PIME Rime caches (first run after an update may take 15-20s)..."
+            & $PimePython -B $PrebuildScript
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning "PIME cache prebuild failed; the logon prewarm will retry it in the background."
+            }
+        }
         Write-Host "Synced Suixie plugin to $PimePluginDst and restarted PIME." -ForegroundColor Green
+    }
+}
+
+# 9. Install the per-user logon prewarm shortcut (no elevation needed).
+$PrewarmInstaller = Join-Path $Root "ime-setup\install-prewarm.ps1"
+if (Test-Path -LiteralPath $PrewarmInstaller) {
+    if ($DryRun) {
+        Write-Host "[DryRun] Install PIME prewarm startup shortcut via $PrewarmInstaller"
+    } elseif (Test-Path -LiteralPath (Join-Path $PimeDir "PIMELauncher.exe")) {
+        & $PrewarmInstaller -Root $Root
     }
 }
 

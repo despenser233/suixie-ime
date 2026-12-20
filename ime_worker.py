@@ -1,8 +1,15 @@
 """One PIME process, one model. Only a committed word enters the worker."""
 from collections import OrderedDict, deque
 import json, sys, threading, time
+from pathlib import Path
 import associations
 import completions, context_sample, learning, preferences
+
+_IME_PY = Path(__file__).resolve().parent / 'suixie-ime' / 'python'
+if str(_IME_PY) not in sys.path:
+    sys.path.insert(0, str(_IME_PY))
+from input_methods.suixie import incremental_decode
+from sentence_search import SentenceSearch
 
 MAX_BG_CANDIDATES = 4
 MAX_BG_TOKENS = 6
@@ -42,6 +49,11 @@ class WorkerSession:
         self.opening_key = getattr(engine, 'adapter_key', None)
         self.cached_context = None
         self.mt_cache = OrderedDict()
+        self.decoder = incremental_decode.SegmentedDecoder()
+        if getattr(self.index, 'words', None):
+            self.decoder._get_buckets(self.index.words)
+        self.direct_abbr_index = incremental_decode.DirectAbbrIndex(self.index)
+        self.sentence_search = SentenceSearch(self.index, self.direct_abbr_index) if self.direct_abbr_index.by_abbr else None
         self.bg_cancel = threading.Event()
         self.fg_cancel = threading.Event()
 
@@ -63,6 +75,13 @@ class WorkerSession:
         self.mt_cache[key] = prob
 
     def _handle_bg(self, request):
+        if request.get('sentence'):
+            try:
+                if self.sentence_search is None or self.sentence_search.direct is not self.direct_abbr_index:
+                    self.sentence_search = SentenceSearch(self.index, self.direct_abbr_index)
+                return self.sentence_search.expand(self, request)
+            except (RuntimeError, ValueError, OSError, KeyError, IndexError, TypeError):
+                return {'error': True}
         context = request.get('context', '')
         candidates = request.get('candidates') or []
         gen = request.get('gen')
@@ -118,28 +137,63 @@ class WorkerSession:
                 code = request['spelling']
                 count = request.get('count', self.opts['count'])
                 reply = self.index.spelling(code, *distribution, count, request.get('mode', 2))
-                if 'learning' in request:
-                    learning_on = bool(request['learning'])
-                elif read_opts is not None:
-                    learning_on = bool(read_opts().get('learning', 0))
-                else:
-                    learning_on = bool(self.opts.get('learning', 0))
-                if learning_on and len(code) >= 2 and code.isascii() and code.isalpha():
-                    seen = {w.lstrip().lower() for w, _ in reply}
-                    mode = request.get('mode', 2)
-                    phrase_matches = getattr(self.index, 'phrase_matches', None)
-                    extra = [
-                        (w, min(0.5, 0.05 + hits * 0.02))
-                        for w, hits in sorted(completions.phrases().items(), key=lambda x: -x[1])
-                        if w.lstrip().lower() not in seen and (
-                            (w.isascii() and w.isalpha() and w.lower().startswith(code))
-                            or (phrase_matches is not None and phrase_matches(w, code, mode))
+                # Personal words enter the PIME pool via memory and dictionary indexes.
+            if request.get('mixed'):
+                code = request['spelling']
+                ft_direct = bool(request.get('first_token_direct', self.opts.get('first_token_direct', 0)))
+                preedit = request.get('preedit', '')
+                run_direct = ft_direct and incremental_decode.is_direct_first_token_code(code, preedit)
+                ftg = bool(request.get('first_token_guide', self.opts.get('first_token_guide', 0)))
+                seg = bool(request.get('segment_predict', self.opts.get('segment_predict', 0)))
+                min_ftg_len = int(request.get('min_code_len', incremental_decode.FIRST_TOKEN_MIN_LEN))
+                run_ftg = ftg and len(code) >= min_ftg_len
+                if distribution is not None or ((run_ftg or seg) and len(code) >= 2):
+                    out = dict(items=reply, syllable=code in self.index.syllables)
+                    if run_direct and not self.fg_cancel.is_set():
+                        # Check preedit syllable count BEFORE lookup; use O(1) DirectAbbrIndex reusing formal-context distribution.
+                        if getattr(self, 'direct_abbr_index', None) is not None and self.direct_abbr_index.by_abbr:
+                            pick, direct_fb = self.direct_abbr_index.pick(
+                                code, distribution,
+                                preedit=preedit,
+                            )
+                        else:
+                            ft_cands, direct_fb = incremental_decode.score_first_token_prefixes(
+                                code, distribution, self.index,
+                                mode=request.get('mode', 2),
+                                min_code_len=incremental_decode.DIRECT_MIN_SYLLABLES,
+                            )
+                            pick = incremental_decode.first_token_pick(code, ft_cands, preedit=preedit)
+                        if pick is not None:
+                            out['direct_pick'] = pick
+                        out['fallback_count'] = direct_fb
+                    if (run_ftg or seg) and len(code) >= 2 and not self.fg_cancel.is_set():
+                        def _seg_scorer(tmp_ctx, cands):
+                            if self.fg_cancel.is_set() or not tmp_ctx or not cands:
+                                return {}
+                            return self.engine.score_candidates(
+                                tmp_ctx, cands[:4], max_tokens=4, min_tokens=1,
+                                budget_ms=20.0, max_steps=6, cancel=self.fg_cancel,
+                            )
+                        dec = self.decoder.decode(
+                            code=code,
+                            context=word,
+                            rime_page=request.get('rime_page', ()),
+                            ai_items=reply,
+                            distribution=distribution,
+                            index=self.index,
+                            vocab_words=getattr(self.index, 'words', ()),
+                            first_token_guide=run_ftg,
+                            segment_predict=seg,
+                            beam_width=request.get('beam_width', incremental_decode.DEFAULT_BEAM_WIDTH),
+                            mode=request.get('mode', 2),
+                            model_key=f'{self.model}:{self.opening_key}',
+                            segment_scorer=_seg_scorer if seg else None,
+                            min_code_len=min_ftg_len,
+                            cancel=self.fg_cancel,
                         )
-                    ]
-                    if extra:
-                        reply = sorted(list(reply) + extra, key=lambda x: -x[1])[:count]
-                if request.get('mixed'):
-                    reply = dict(items=reply, syllable=request['spelling'] in self.index.syllables)
+                        out['incremental'] = dec['candidates']
+                        out['fallback_count'] = dec['fallback_count']
+                    reply = out
             return reply
 
         prefetch = bool(initials and request.get('prefetch'))
@@ -160,12 +214,15 @@ class WorkerSession:
                 self.index = InitialIndex(self.engine)
             self.opening_key = False
             self.mt_cache.clear()
+            self.decoder.cache.invalidate_context()
+            self.direct_abbr_index = incremental_decode.DirectAbbrIndex(self.index)
         adapter = learning.model_for(self.model)
         expected = (adapter, adapter.stat().st_mtime_ns) if opts.get('lora') and adapter.exists() else None
         if expected != self.opening_key:
             self.opening = opening_distribution(self.engine, opts)
             self.opening_key = getattr(self.engine, 'adapter_key', None)
             self.mt_cache.clear()
+            self.decoder.cache.invalidate_context()
         hint = None
         if not prefetch:
             try:
@@ -261,6 +318,20 @@ def serve(session, stdin, stdout, read_opts=None):
                 continue
         reply = session.handle_request(payload, read_opts=read_opts, enqueued_at=enqueued_at)
         write_reply(req_id, reply)
+        if enqueued_at is not None and isinstance(payload, dict) and payload.get('warm_segments'):
+            search = session.sentence_search
+            deadline = enqueued_at + 0.030
+
+            def busy():
+                with cond:
+                    return eof or bool(fg_queue) or pending_bg is not None or time.monotonic() >= deadline
+
+            if search is not None and not busy():
+                try:
+                    search.warm(session, payload['context'], payload['warm_segments'], busy)
+                except (RuntimeError, ValueError, OSError, KeyError, IndexError, TypeError):
+                    # Speculation is optional and must never take down the worker.
+                    pass
     t.join(timeout=1.0)
 
 
